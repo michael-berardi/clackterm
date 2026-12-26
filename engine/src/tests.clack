@@ -1,6 +1,6 @@
 use crate::benches::sample;
 use crate::cell:: {
-    get_u16, get_u32, pack_row, palette, rgb, unpack_row, Graphemes, Row
+    get_u16, get_u32, palette, rgb, unpack_row, Graphemes, Packer, Row
 };
 use crate::frame:: {
     ALT_SCREEN, BELL, CURSOR_VISIBLE, FOLLOW_BOTTOM, FULL_SNAPSHOT, HAS_TITLE, KITTY_KEYBOARD, SYNC_FLUSH
@@ -146,15 +146,15 @@ fn colors_pack_as_in_the_protocol() {
 fn packed_rows_unpack_to_the_same_cells() {
     let mut t = small("a\x1b[31mbc\x1b[44m  \x1b[0m中e\u{301}\x1b[4mz");
     let mut g = Graphemes::new();
-    let mut packed: Vec<u8> = Vec::new();
+    let mut packer = Packer::new();
     let cells: Vec<Cell> = (0..10).map(|c| t.cell(0, c).unwrap()).collect();
-    pack_row(&cells, true, &t.graphemes, &mut packed);
+    packer.pack(&Row::of(cells.clone(), true), &t.graphemes);
+    let packed = packer.bytes().to_vec();
     let mut back: Vec<Cell> = Vec::new();
     unpack_row(&packed, &mut g, &mut back);
     assert_eq!(back.len(), 9);
-    let mut again: Vec<u8> = Vec::new();
-    pack_row(&back, true, &g, &mut again);
-    assert_eq!(packed, again);
+    packer.pack(&Row::of(back.clone(), true), &g);
+    assert_eq!(packed, packer.bytes().to_vec());
     for c in 0..7 {
         assert_eq!(back[c], cells[c]);
     }
@@ -790,4 +790,127 @@ fn throughput() {
     println!("search of {} rows: {:.1} ms, {} hits; new width: {:.1} ms", t.scrollback_len(), search_ms, hits, (std::time::monotonic_ns() - start) as f64 / 1e6);
     // Far below what it does, so that only a real collapse fails here.
     assert!(mb > 5.0, "{} MB/s", mb);
+}
+
+// ---- fast paths ----
+
+/// What takes the long way through the parser, byte by byte, and what takes the short one look the same.
+fn both_ways(input: &[u8], cols: usize, rows: usize) {
+    let mut short = Terminal::new(cols, rows, 50);
+    short.feed(input);
+    let mut long = Terminal::new(cols, rows, 50);
+    for b in input {
+        long.feed(&[*b]);
+    }
+    for step in 0..3 {
+        assert_eq!(short.encode_frame("", true), long.encode_frame("", true), "step {}", step);
+        assert_eq!(short.extract_text(100), long.extract_text(100));
+        assert_eq!(short.cursor(), long.cursor());
+        short.scroll_viewport(7);
+        long.scroll_viewport(7);
+    }
+    short.resize(cols + 3, rows);
+    long.resize(cols + 3, rows);
+    assert_eq!(short.encode_frame("", true), long.encode_frame("", true));
+}
+
+#[test]
+fn a_saved_cursor_does_not_wrap_after_a_resize() {
+    let mut t = Terminal::new(4, 3, 0);
+    feed(&mut t, "\x1b[?7l\x1b[?1049h\x1b[1;4Hx\x1b[s");
+    t.resize(9, 3);
+    feed(&mut t, "\x1b[uab");
+    assert_eq!(row(&t, 0), "   ab");
+}
+
+#[test]
+fn real_output_is_the_same_byte_by_byte() {
+    both_ways(&sample(20000), 80, 12);
+    both_ways(&sample(20000), 31, 7);
+}
+
+#[test]
+fn colors_and_places_of_all_lengths() {
+    let mut s = String::new();
+    for n in [0, 7, 42, 99, 100, 255, 256, 999, 1000, 65536, 9999999] {
+        for t in [format!("38;5;{}", n), format!("48;5;{}", n), format!("38;2;{};1;22", n), format!("48;2;1;{};3", n), format!("38;2;200;30;{}", n),
+        format!("38:2::{}:2:3", n), format!("48:5:{}", n), format!("38;5;{};1", n), format!("38;2;{};4", n), format!("38;5:{}", n)] {
+            s.push_str(&format!("\x1b[{}mx\x1b[{};{}Hy\x1b[;{}Hz\x1b[{}H", t, n % 9, n, n, n % 5));
+        }
+        s.push_str("\x1b[m\r\n");
+    }
+    both_ways(s.as_bytes(), 40, 8);
+    assert_eq!((pen("\x1b[38;2;1;22;233m").fg, pen("\x1b[48;5;7m").bg, pen("\x1b[38;5;256m").fg), (rgb(1, 22, 233), palette(7), 0));
+    assert_eq!((pen("\x1b[38;2;1;2;256m").fg, pen("\x1b[38;2;1;2m").fg, pen("\x1b[38;5m").fg), (0, rgb(1, 2, 0), palette(0)));
+}
+
+#[test]
+fn numbers_at_the_end_of_the_input() {
+    // The fast ways need some bytes behind a sequence: cut it everywhere.
+    let s = "\x1b[38;2;10;200;30mab\x1b[2;3Hcd\x1b[48;5;100mef中文字é\u{301}┌─┐😀gh\x1b[?25l\x1b[1;4;7;9mij\r\nk";
+    let mut want = Terminal::new(12, 4, 5);
+    feed(&mut want, s);
+    let want = want.encode_frame("", true);
+    for cut in 0..s.len() {
+        let mut t = Terminal::new(12, 4, 5);
+        t.feed(&s.as_bytes()[..cut]);
+        t.feed(&s.as_bytes()[cut..]);
+        assert_eq!(t.encode_frame("", true), want, "cut at {}", cut);
+    }
+}
+
+#[test]
+fn characters_of_all_kinds_in_one_row() {
+    let s = "ab 中文 한국어 ひらがな ┌─┬─┐ ░▒▓█ ⠁⠃ é ñ Я ￥ＡＢ ｱｲ e\u{301}中\u{302} 🇩🇪👩\u{200d}💻 ❤\u{fe0f} \u{200b}x𝒳𠀀   ";
+    for cols in 2..45 {
+        both_ways(format!("{}\r\n\x1b[41m{}\x1b[K\x1b[m\r\n{}\r{}", s, s, s, "中 x").as_bytes(), cols, 6);
+    }
+    // Text over text of another width.
+    for col in 1..12 {
+        both_ways(format!("中文字中文字\r\x1b[{}Cé─x中\r\x1b[{}C\x1b[42mab\x1b[2P\x1b[@\x1b[2X", col, col + 2).as_bytes(), 14, 2);
+    }
+}
+
+#[test]
+fn broken_utf8_is_the_same_everywhere() {
+    for bad in [&b"\xe4\xb8"[..], b"\xe0\x80\x80", b"\xed\xa0\x80", b"\xf0\x80\x80\x80", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80", b"\xc0\x80", b"\xc3", b"\x80\xbf",
+    b"\xe4\xb8\xc3\xa9", b"\xff\xfe"] {
+        let mut s = "中文字中文字".as_bytes().to_vec();
+        s.extend_from_slice(bad);
+        s.extend_from_slice("中文字é plain text behind it".as_bytes());
+        s.extend_from_slice(bad);
+        both_ways(&s, 60, 2);
+        assert!(text_of(Terminal::new(60, 2, 0).feed(&s).responses.as_slice()).is_empty());
+    }
+    let mut t = Terminal::new(20, 1, 0);
+    t.feed(b"\xe4\xb8\xadx\xe0\x80\x80y\xed\xa0\x80z");
+    assert_eq!(row(&t, 0), "中x\u{fffd}\u{fffd}\u{fffd}y\u{fffd}\u{fffd}\u{fffd}z");
+}
+
+#[test]
+fn every_width_in_the_table_is_right() {
+    let mut widths = crate::width::Widths::new();
+    for round in 0..2 {
+        for cp in 0..0x11000u32 {
+            assert_eq!(widths.get(cp), wcwidth(cp), "U+{:04X} round {}", cp, round);
+        }
+    }
+}
+
+#[test]
+fn history_shows_what_the_screen_showed() {
+    let lines = ["plain", "  \x1b[31mred\x1b[0m gap   \x1b[4m  \x1b[m", "│ box ─ │  ", "中文 mixed 字", "\x1b[44m  \x1b[K\x1b[m", "a│    ", "\x1b]8;;http://a/\x07l中k ┌ \x1b]8;;\x07", "e\u{301} 😀│x", "", "tab\tstop"];
+    let mut before = Terminal::new(20, lines.len(), 100);
+    let text = lines.join("\x1b[m\r\n");
+    feed(&mut before, &text);
+    let want = full(&mut before);
+    let mut t = Terminal::new(20, lines.len(), 100);
+    feed(&mut t, &text);
+    feed(&mut t, &"\x1b[m\r\n".repeat(lines.len()));
+    t.scroll_viewport(lines.len() as i64);
+    let got = full(&mut t);
+    for k in 0..lines.len() {
+        assert_eq!(got.lines[k].runs, want.lines[k].runs, "row {}", k);
+    }
+    assert_eq!(t.hyperlink_at(6, 2), Some("http://a/".to_string()));
 }

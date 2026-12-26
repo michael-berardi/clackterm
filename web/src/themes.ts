@@ -120,7 +120,7 @@ export const SOLARIZED_DARK: Readonly<ClackTermTheme> = Object.freeze({
   magenta: "#d33682",
   cyan: "#2aa198",
   white: "#eee8d5",
-  brightBlack: "#002b36",
+  brightBlack: "#586e75",
   brightRed: "#cb4b16",
   brightGreen: "#586e75",
   brightYellow: "#657b83",
@@ -169,8 +169,10 @@ export function parseColor(input: string): ParsedColor | null {
   return { rgb: (r! << 16) | (g! << 8) | b!, alpha };
 }
 
+const HEX: readonly string[] = Array.from({ length: 256 }, (_, n) => n.toString(16).padStart(2, "0"));
+
 export function cssColor(rgb: number, alpha = 1): string {
-  if (alpha >= 1) return `#${rgb.toString(16).padStart(6, "0")}`;
+  if (alpha >= 1) return "#" + HEX[(rgb >>> 16) & 0xff]! + HEX[(rgb >>> 8) & 0xff]! + HEX[rgb & 0xff]!;
   return `rgba(${(rgb >>> 16) & 0xff}, ${(rgb >>> 8) & 0xff}, ${rgb & 0xff}, ${alpha})`;
 }
 

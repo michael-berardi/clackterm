@@ -12,12 +12,25 @@
     <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
   </button>
   <div id="spring" data-bezel-drag-region></div>
-  <button id="look" class="icon" type="button" aria-label="Appearance" title="Appearance" aria-haspopup="true" aria-expanded="false">
+  <button id="look" class="icon" type="button" aria-label="Appearance" title="Appearance (⌘,)" aria-haspopup="dialog" aria-controls="looks" aria-expanded="false">
     <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" class="solid"/></svg>
   </button>
 </header>
 <main id="stage"></main>
-<div id="looks" role="group" aria-label="Appearance" hidden></div>
+<div id="looks" role="dialog" aria-label="Appearance" hidden>
+  <div id="themes" role="group" aria-label="Theme"></div>
+  <div class="row">
+    <label for="opacity">Opacity</label>
+    <input id="opacity" type="range" min="50" max="100">
+    <output id="opaque" for="opacity"></output>
+  </div>
+  <div class="row" role="group" aria-label="Text size">
+    <span>Text size</span>
+    <button id="less" class="icon" type="button" aria-label="Smaller text" title="Smaller (⌘−)">−</button>
+    <output id="points"></output>
+    <button id="more" class="icon" type="button" aria-label="Bigger text" title="Bigger (⌘+)">+</button>
+  </div>
+</div>
 <form id="find" role="search" hidden>
   <input id="query" type="text" aria-label="Find in terminal" placeholder="Find" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
   <output id="count" for="query"></output>

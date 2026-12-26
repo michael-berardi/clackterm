@@ -1,6 +1,6 @@
 {
   "name": "clackterm-web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency Canvas2D terminal surface for CTRM v1 binary frames.",
   "private": true,
   "type": "module",
@@ -30,7 +30,8 @@
     "test": "node --test 'tests/*.test.ts'",
     "check": "npm run typecheck && npm test",
     "build": "tsc -p tsconfig.build.json",
-    "build:browser-check": "esbuild tests/browser/surface-check.ts --bundle --format=iife --outfile=dist/surface-check.js"
+    "build:browser-check": "esbuild tests/browser/surface-check.ts --bundle --format=iife --outfile=dist/surface-check.js",
+    "build:bench": "esbuild tests/bench/paint.ts --bundle --format=iife --target=safari17 --loader:.ctrm=binary --alias:clackterm-base=${BASE:-./src/index.ts} --alias:bench-data=${DATA:-./dist/bench} --outfile=dist/paint.js"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

@@ -5,7 +5,7 @@ import {
   resolveColor, unpackColor,
 } from "../src/protocol.ts";
 import { THEMES, parseColor, resolveTheme } from "../src/themes.ts";
-import { rowCells, splitCells } from "../src/text.ts";
+import { charWidth, isPlainText, rowCells, splitCells } from "../src/text.ts";
 import { encodeFrame } from "./encode-frame.ts";
 
 const sample = encodeFrame({
@@ -125,4 +125,44 @@ test("cell splitting trusts the engine's cell count", () => {
     rowCells([{ startCol: 1, cellCount: 2, text: "漢" }, { startCol: 3, cellCount: 1, text: "x" }], 5),
     [" ", "漢", "", "x", " "],
   );
+});
+
+test("run text is read as TextDecoder reads it, valid or not", () => {
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const frameWith = (text: Uint8Array): Uint8Array => {
+    const frame = encodeFrame({ cols: 200, rows: 1, lines: [{ row: 0, runs: [{ col: 0, cells: 1, text: "" }] }] });
+    const out = new Uint8Array(frame.length + text.length);
+    out.set(frame);
+    out.set(text, frame.length);
+    out[frame.length - 2] = text.length;
+    return out;
+  };
+  const check = (text: Uint8Array): void =>
+    assert.equal(decodeFrame(frameWith(text)).dirtyRows[0]!.runs[0]!.text, decoder.decode(text), [...text].join(" "));
+  for (const text of ["", "a", "é", "中", "한국어 中文", "─│┌", "\u07ff\u0800\ud7ff\ue000\uffff\ufeff", "👩‍💻x", "a".repeat(24), "é".repeat(30), "中".repeat(80)]) {
+    check(new TextEncoder().encode(text));
+  }
+  const parts = [0x00, 0x41, 0x7f, 0x80, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe4, 0xed, 0xef, 0xf0, 0xf4, 0xf5, 0xff];
+  for (const a of parts) for (const b of parts) for (const c of parts) {
+    check(Uint8Array.of(a, b, c));
+    check(Uint8Array.of(0x78, a, b, c, 0x79));
+  }
+});
+
+test("short ways through text give what the long way gives", () => {
+  assert.equal(isPlainText("Plain ~ é"), true);
+  for (const text of ["\x1f", "\x7f", "\x9f", "\xad", "\u0301", "中", "─"]) assert.equal(isPlainText(`a${text}`), false);
+  const slow = (text: string, count: number, cols: number, startCol: number): string[] => {
+    const out = new Array<string>(cols).fill(" ");
+    let col = startCol;
+    for (const cell of splitCells(text, count)) if (col < cols) out[col++] = cell.text;
+    return out;
+  };
+  for (const [text, count, col] of [["hello é", 7, 1], ["hello", 3, 0], ["hello", 5, 6], ["ab", 4, 0]] as const) {
+    assert.deepEqual(rowCells([{ startCol: col, cellCount: count, text }], 9), slow(text, count, 9, col), text);
+  }
+  // Asked twice, because the answer is remembered.
+  for (let round = 0; round < 2; round++) {
+    assert.deepEqual([0x41, 0x301, 0x200d, 0x2500, 0x4e2d, 0xac00, 0xff01, 0xffff, 0x1f600].map(charWidth), [1, 0, 0, 1, 2, 2, 2, 1, 2]);
+  }
 });

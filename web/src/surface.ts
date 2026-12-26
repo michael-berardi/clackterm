@@ -1,6 +1,6 @@
 /** Canvas2D terminal surface: paints CTRM frames and turns DOM input into terminal input. */
 
-import { drawGlyph, isFillGlyph, isGeometricGlyph, lineThickness } from "./glyphs.ts";
+import { drawGlyph, glyphRects, isFillGlyph, isGeometricGlyph, lineThickness, shadeAlpha } from "./glyphs.ts";
 import {
   encodeKeyEvent,
   encodeMouseEvent,
@@ -14,6 +14,7 @@ import {
   CURSOR_HIDDEN_ROW,
   CURSOR_STYLE,
   MOUSE_MODE,
+  contrastRatio,
   decodeFrame,
   ensureContrast,
   mixRgb,
@@ -34,7 +35,7 @@ import {
   type SelectionPoint,
   type SelectionRange,
 } from "./selection.ts";
-import { rowCells, splitCells } from "./text.ts";
+import { isPlainText, rowCells, splitCells } from "./text.ts";
 import { PARETO_DARK, cssColor, resolveTheme, type ClackTermTheme, type ResolvedTheme } from "./themes.ts";
 
 export type CursorShape = "block" | "underline" | "bar";
@@ -114,11 +115,15 @@ export interface ViewportState {
 }
 
 interface PaintPiece {
-  /** 0 batched text, 1 geometric glyph, 2 individually fitted character. */
-  kind: 0 | 1 | 2;
+  /** 0 batched text, 1 geometric glyph and its repeats, 2 individually fitted character, 3 batched wide characters. */
+  kind: 0 | 1 | 2 | 3;
   col: number;
   width: number;
   text: string;
+  /** The character of kinds 1 and 2. */
+  cp: number;
+  /** How often kind 1 repeats in `width`. */
+  count: number;
 }
 
 interface SurfaceRow {
@@ -147,6 +152,8 @@ const EDGE_SCROLL_MS = 50;
 /** Give up waiting for the engine to answer an edge scroll after this many ticks. */
 const EDGE_SCROLL_PATIENCE = 10;
 const MAX_CACHED_WIDTHS = 4096;
+/** With more backgrounds than this, an image is faster. */
+const MAX_RECTS = 64;
 const BUTTONS: readonly MouseButton[] = ["left", "middle", "right"];
 
 function detectMac(): boolean {
@@ -157,6 +164,35 @@ const emptyRow = (): SurfaceRow => ({ runs: [], wrapped: false, pieces: null, ce
 
 /** Characters every monospace font draws at its nominal advance, so runs of them batch. */
 const isPlainChar = (cp: number): boolean => cp >= 0x20 && cp < 0x250 && cp !== 0xad;
+
+/** Kana, Han and Hangul syllables: nearly every font gives them one width, so runs of them can batch too. */
+const isSquareChar = (cp: number): boolean =>
+  (cp >= 0x4e00 && cp <= 0x9fff) ||
+  (cp >= 0xac00 && cp <= 0xd7a3) ||
+  (cp >= 0x3041 && cp <= 0x3096) ||
+  (cp >= 0x30a1 && cp <= 0x30fa) ||
+  (cp >= 0x3400 && cp <= 0x4dbf);
+
+const isBlankText = (text: string): boolean => text.charCodeAt(0) <= 0x20 ? text.trim() === "" : text === "\u3000" || text === "\xa0";
+
+const NO_PIECES: PaintPiece[] = [];
+
+const DECORATIONS =
+  ATTRS.UNDERLINE | ATTRS.DOUBLE_UNDERLINE | ATTRS.CURLY_UNDERLINE | ATTRS.HAS_HYPERLINK | ATTRS.STRIKETHROUGH;
+
+function sameRuns(a: readonly DecodedRun[], b: readonly DecodedRun[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const [p, q] = [a[i]!, b[i]!];
+    if (
+      p.text !== q.text || p.fg !== q.fg || p.bg !== q.bg || p.attrs !== q.attrs ||
+      p.startCol !== q.startCol || p.cellCount !== q.cellCount
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Measure a cell in whole device pixels from the canvas font metrics. */
 export function measureCellMetrics(
@@ -198,7 +234,8 @@ export class ClackTermSurface {
   private theme: ResolvedTheme;
   private metrics: CellMetrics;
   private fonts: { css: string; spacing: number }[] = [];
-  private readonly glyphWidths = new Map<string, number>();
+  /** By style, as in `fonts`. */
+  private readonly glyphWidths = [0, 1, 2, 3].map(() => new Map<string, number>());
   private readonly contrastCache = new Map<number, number>();
 
   private rows: SurfaceRow[] = [];
@@ -216,8 +253,14 @@ export class ClackTermSurface {
   private blinkTimer = 0;
   private blinkOn = true;
   private paintedCursorRow = -1;
-  /** Font set on the context; reading `ctx.font` back returns a normalised string. */
-  private activeFont = "";
+  // What the context is set to while painting; reading it back is slow and returns normalised strings.
+  private activeStyle = 0;
+  private activeSpacing = 0;
+  /** `0xRRGGBB`, or -1 for anything else. */
+  private activeFill = -1;
+  private readonly canSpace: boolean;
+  /** A pixel per cell, for frames with many backgrounds. */
+  private colorMap: { context: CanvasRenderingContext2D; image: ImageData } | null = null;
 
   private selection: SelectionRange | null = null;
   private selectionText = "";
@@ -260,6 +303,7 @@ export class ClackTermSurface {
     const ctx = this.canvas.getContext("2d");
     if (!ctx) throw new Error("clackterm: Canvas2D is unavailable");
     this.ctx = ctx;
+    this.canSpace = "letterSpacing" in ctx;
 
     this.textarea = this.doc.createElement("textarea");
     this.textarea.setAttribute("aria-label", options.ariaLabel ?? "Terminal input");
@@ -314,11 +358,12 @@ export class ClackTermSurface {
       this.dirty = new Uint8Array(next.rows).fill(1);
       for (const row of this.rows) row.cells = null;
     }
-    if (next.fullSnapshot) {
-      this.rows = Array.from({ length: next.rows }, emptyRow);
-      this.dirty.fill(1);
-    }
     for (const row of next.dirtyRows) this.storeRow(row);
+    if (next.fullSnapshot) {
+      const present = new Uint8Array(next.rows);
+      for (const row of next.dirtyRows) present[row.row] = 1;
+      for (let i = 0; i < next.rows; i++) if (!present[i]) this.storeRow({ row: i, wrapped: false, runs: [] });
+    }
     if (previous && previous.reverseVideo !== next.reverseVideo) this.dirty.fill(1);
     this.frame = next;
 
@@ -511,6 +556,7 @@ export class ClackTermSurface {
       this.endDrag();
       this.canvas.width = 0;
       this.canvas.height = 0;
+      this.colorMap = null;
       return;
     }
     if (!this.fit()) this.refresh();
@@ -534,13 +580,20 @@ export class ClackTermSurface {
     this.selection = null;
     this.selectionText = "";
     this.lineCache.clear();
-    this.glyphWidths.clear();
+    this.colorMap = null;
+    for (const widths of this.glyphWidths) widths.clear();
     this.contrastCache.clear();
   }
 
   // --------------------------------------------------------- buffer access
 
+  /** A row that says what it already said is not painted again. */
   private storeRow(row: DecodedRow): void {
+    const old = this.rows[row.row]!;
+    if (sameRuns(old.runs, row.runs)) {
+      old.wrapped = row.wrapped;
+      return;
+    }
     this.rows[row.row] = { runs: row.runs, wrapped: row.wrapped, pieces: null, cells: null };
     this.dirty[row.row] = 1;
   }
@@ -574,7 +627,7 @@ export class ClackTermSurface {
 
   private applyFont(): void {
     this.metrics = measureCellMetrics(this.ctx, this.font, this.dpr());
-    this.glyphWidths.clear();
+    for (const widths of this.glyphWidths) widths.clear();
     this.dirty.fill(1);
     const px = this.font.fontSize * this.metrics.dpr;
     // Index: bit 0 bold, bit 1 italic. `spacing` closes the gap between the
@@ -640,40 +693,144 @@ export class ClackTermSurface {
     if (this.paused || this.disposed || this.canvas.width === 0) return;
     const { ctx, canvas } = this;
     const ch = this.metrics.height;
-    this.activeFont = "";
     ctx.textBaseline = "alphabetic";
     ctx.fontKerning = "none";
+    ctx.font = this.fonts[0]!.css;
+    this.activeStyle = 0;
+    if (this.canSpace) ctx.letterSpacing = "0px";
+    this.activeSpacing = 0;
+    this.activeFill = -1;
 
-    const all = !this.dirty.includes(0);
-    if (all) this.fillBackground(0, 0, canvas.width, canvas.height);
+    const list: number[] = [];
     for (let row = 0; row < this.rows.length; row++) {
-      if (!this.dirty[row]) continue;
-      this.dirty[row] = 0;
-      const y = row * ch;
-      if (y >= canvas.height) continue;
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, y, canvas.width, ch);
-      ctx.clip();
-      if (!all) this.fillBackground(0, y, canvas.width, ch);
-      this.paintRow(row, y);
-      ctx.restore();
-      this.activeFont = "";
+      if (this.dirty[row] && row * ch < canvas.height) list.push(row);
     }
+    if (!this.dirty.includes(0)) this.fillBackground(0, 0, canvas.width, canvas.height);
+    else for (const row of list) this.fillBackground(0, row * ch, canvas.width, ch);
+    this.dirty.fill(0);
+    this.paintBackgrounds(list);
+    for (const row of list) {
+      if (!this.isBlank(row)) this.within([0, row * ch, canvas.width, ch], () => this.paintRow(row, row * ch));
+    }
+  }
+
+  /** A row that shows the background only. */
+  private isBlank(index: number): boolean {
+    return (
+      this.rows[index]!.runs.length === 0 && !this.selection && !this.hover && this.frame?.cursorRow !== index
+    );
+  }
+
+  /** Runs `draw` with painting limited to `rects`; the context is afterwards as it was before. */
+  private within(rects: readonly number[], draw: () => void): void {
+    const { ctx, activeStyle, activeSpacing, activeFill } = this;
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < rects.length; i += 4) ctx.rect(rects[i]!, rects[i + 1]!, rects[i + 2]!, rects[i + 3]!);
+    ctx.clip();
+    draw();
+    ctx.restore();
+    this.activeStyle = activeStyle;
+    this.activeSpacing = activeSpacing;
+    this.activeFill = activeFill;
+  }
+
+  // Setting a property of the context costs far more than comparing two numbers.
+
+  private setFill(rgb: number): void {
+    if (this.activeFill === rgb) return;
+    this.activeFill = rgb;
+    this.ctx.fillStyle = cssColor(rgb);
+  }
+
+  private setFillCss(css: string): void {
+    this.activeFill = -1;
+    this.ctx.fillStyle = css;
+  }
+
+  private setStyle(style: number): void {
+    if (this.activeStyle === style) return;
+    this.activeStyle = style;
+    this.ctx.font = this.fonts[style]!.css;
+  }
+
+  private setSpacing(spacing: number): void {
+    if (this.activeSpacing === spacing) return;
+    this.activeSpacing = spacing;
+    this.ctx.letterSpacing = `${spacing}px`;
   }
 
   private fillBackground(x: number, y: number, w: number, h: number): void {
     const { ctx } = this;
     const { rgb, alpha } = this.theme.background;
-    if (this.frame?.reverseVideo) {
-      ctx.fillStyle = cssColor(this.theme.foreground);
-    } else if (this.options.allowTransparency) {
+    if (this.frame?.reverseVideo) this.setFill(this.theme.foreground);
+    else if (this.options.allowTransparency) {
       ctx.clearRect(x, y, w, h);
       // An opaque theme background means "let the glass through"; a tint is painted.
       if (alpha === 0 || alpha === 1) return;
-      ctx.fillStyle = cssColor(rgb, alpha);
-    } else ctx.fillStyle = cssColor(rgb);
+      this.setFillCss(cssColor(rgb, alpha));
+    } else this.setFill(rgb);
     ctx.fillRect(x, y, w, h);
+  }
+
+  /** Cell backgrounds of the rows in `list`, before anything else of them is painted. */
+  private paintBackgrounds(list: readonly number[]): void {
+    const { ctx, cols } = this;
+    const { width: cw, height: ch } = this.metrics;
+    // Row, first column, last column plus 1 and colour of every rectangle; neighbours of one colour are one.
+    const rects: number[] = [];
+    for (const index of list) {
+      let color = -1;
+      let from = 0;
+      let to = 0;
+      for (const run of this.rows[index]!.runs) {
+        const bg = this.runBackground(run) ?? -1;
+        if (bg !== color || run.startCol !== to) {
+          if (color >= 0) rects.push(index, from, to, color);
+          color = bg;
+          from = run.startCol;
+        }
+        to = run.startCol + run.cellCount;
+      }
+      if (color >= 0) rects.push(index, from, to, color);
+    }
+    if (rects.length <= MAX_RECTS * 4) {
+      for (let i = 0; i < rects.length; i += 4) {
+        this.setFill(rects[i + 3]!);
+        ctx.fillRect(rects[i + 1]! * cw, rects[i]! * ch, (rects[i + 2]! - rects[i + 1]!) * cw, ch);
+      }
+      return;
+    }
+
+    // Gradients and pictures: thousands of rectangles take milliseconds, one image with a pixel per cell does not.
+    const height = this.rows.length;
+    let map = this.colorMap;
+    if (!map || map.image.width !== cols || map.image.height !== height) {
+      const canvas = this.doc.createElement("canvas");
+      canvas.width = cols;
+      canvas.height = height;
+      const context = canvas.getContext("2d")!;
+      const image = context.createImageData(cols, height);
+      this.colorMap = map = { context, image };
+    }
+    const { data } = map.image;
+    data.fill(0);
+    for (let i = 0; i < rects.length; i += 4) {
+      const color = rects[i + 3]!;
+      const start = rects[i]! * cols;
+      const end = (start + Math.min(rects[i + 2]!, cols)) * 4;
+      for (let at = (start + rects[i + 1]!) * 4; at < end; at += 4) {
+        data[at] = color >>> 16;
+        data[at + 1] = (color >>> 8) & 0xff;
+        data[at + 2] = color & 0xff;
+        data[at + 3] = 255;
+      }
+    }
+    map.context.putImageData(map.image, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(map.context.canvas, 0, 0, cols * cw, height * ch);
+    // Emoji are images as well.
+    ctx.imageSmoothingEnabled = true;
   }
 
   private paintRow(index: number, y: number): void {
@@ -681,124 +838,203 @@ export class ClackTermSurface {
     const row = this.rows[index]!;
     const { width: cw, height: ch } = this.metrics;
 
-    for (const run of row.runs) {
-      const bg = this.runBackground(run);
-      if (bg === null) continue;
-      ctx.fillStyle = cssColor(bg);
-      ctx.fillRect(run.startCol * cw, y, run.cellCount * cw, ch);
-    }
-
     const selected =
       this.selection &&
       selectedColumns(this.selection, this.topLine() + index, this.cols, this.cellsOf(index));
     if (selected) {
-      ctx.fillStyle = this.focused ? this.theme.selectionBackground : this.theme.selectionInactiveBackground;
+      this.setFillCss(this.focused ? this.theme.selectionBackground : this.theme.selectionInactiveBackground);
       ctx.fillRect(selected[0] * cw, y, (selected[1] - selected[0]) * cw, ch);
     }
 
     if (selected && this.theme.selectionForeground !== null) {
-      const from = selected[0] * cw;
-      const to = selected[1] * cw;
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, y, from, ch);
-      ctx.rect(to, y, this.canvas.width - to, ch);
-      ctx.clip();
-      this.paintText(row, y, null);
-      ctx.restore();
-      this.activeFont = "";
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(from, y, to - from, ch);
-      ctx.clip();
-      this.paintText(row, y, this.theme.selectionForeground);
-      ctx.restore();
-      this.activeFont = "";
+      const left = selected[0] * cw;
+      const right = selected[1] * cw;
+      this.within([0, y, left, ch, right, y, this.canvas.width - right, ch], () => this.paintText(row, y, null));
+      this.within([left, y, right - left, ch], () => this.paintText(row, y, this.theme.selectionForeground));
     } else this.paintText(row, y, null);
 
     for (const span of this.hover?.spans ?? []) {
       if (span.row !== index) continue;
       const run = row.runs.find((r) => span.startCol < r.startCol + r.cellCount && span.startCol >= r.startCol);
-      ctx.fillStyle = cssColor(run ? this.runForeground(run, true) : this.defaultForeground());
+      this.setFill(run ? this.runForeground(run, true) : this.defaultForeground());
       this.underline(span.startCol * cw, y, (span.endCol - span.startCol) * cw, "solid");
     }
     if (this.frame?.cursorRow === index) this.paintCursor(row, y);
   }
 
-  private piecesOf(row: SurfaceRow): PaintPiece[][] {
-    return (row.pieces ??= row.runs.map((run) => {
+  private piecesOf(row: SurfaceRow): readonly PaintPiece[][] {
+    if (row.pieces) return row.pieces;
+    const all: PaintPiece[][] = [];
+    // The last piece of the row while more wide characters may join it.
+    let open: PaintPiece | null = null;
+    let before: DecodedRun | null = null;
+    for (const run of row.runs) {
+      const { text, cellCount, startCol } = run;
+      if (
+        open &&
+        (startCol !== open.col + open.width || run.fg !== before!.fg || run.bg !== before!.bg || run.attrs !== before!.attrs)
+      ) {
+        open = null;
+      }
+      before = run;
+      // The engine gives every wide character a run of its own.
+      if (cellCount === 2 && text.length === 1 && isSquareChar(text.charCodeAt(0))) {
+        if (open) {
+          open.text += text;
+          open.width += 2;
+          all.push(NO_PIECES);
+        } else {
+          open = { kind: 3, col: startCol, width: 2, text, cp: 0, count: 1 };
+          all.push([open]);
+        }
+        continue;
+      }
+      open = null;
+      if (text.length === cellCount && isPlainText(text)) {
+        all.push(isBlankText(text) ? NO_PIECES : [{ kind: 0, col: startCol, width: cellCount, text, cp: 0, count: 1 }]);
+        continue;
+      }
       const pieces: PaintPiece[] = [];
-      let col = run.startCol;
-      for (const cell of splitCells(run.text, run.cellCount)) {
+      let last: PaintPiece | null = null;
+      let col = startCol;
+      for (const cell of splitCells(text, cellCount)) {
         const cp = cell.text.codePointAt(0)!;
         const single = cell.text.length === (cp > 0xffff ? 2 : 1);
         const kind = single && isGeometricGlyph(cp) ? 1 : single && cell.width === 1 && isPlainChar(cp) ? 0 : 2;
-        const last = pieces[pieces.length - 1];
         if (kind === 0 && last?.kind === 0) {
           last.text += cell.text;
           last.width++;
-        } else pieces.push({ kind, col, width: cell.width, text: cell.text });
+        } else if (kind === 1 && last?.kind === 1 && last.cp === cp && last.width === last.count && cell.width === 1) {
+          last.width++;
+          last.count++;
+        }
+        else {
+          last = { kind, col, width: cell.width, text: cell.text, cp, count: 1 };
+          pieces.push(last);
+        }
         col += cell.width;
       }
-      return pieces.filter((piece) => piece.text.trim() !== "");
-    }));
+      all.push(pieces.filter((piece) => !isBlankText(piece.text)));
+    }
+    return (row.pieces = all);
   }
 
-  private paintText(row: SurfaceRow, y: number, override: number | null): void {
-    const { ctx } = this;
-    const { width: cw, height: ch } = this.metrics;
+  /** With `from` and `to`, only what can reach these columns has to be painted. */
+  private paintText(row: SurfaceRow, y: number, override: number | null, from = 0, to = Infinity): void {
     const pieces = this.piecesOf(row);
-    row.runs.forEach((run, i) => {
-      if (run.attrs & ATTRS.HIDDEN) return;
-      const css = cssColor(override ?? this.runForeground(run, true));
-      ctx.fillStyle = css;
-      for (const piece of pieces[i]!) {
-        if (piece.kind === 1) {
-          const cp = piece.text.codePointAt(0)!;
-          const raw = override === null && isFillGlyph(cp);
-          if (raw) ctx.fillStyle = cssColor(this.runForeground(run, false));
-          drawGlyph(ctx, cp, piece.col * cw, y, piece.width * cw, ch);
-          if (raw) ctx.fillStyle = css;
-        } else this.paintPiece(piece, run.attrs, y);
+    const { runs } = row;
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i]!;
+      if (run.attrs & ATTRS.HIDDEN) continue;
+      const list = pieces[i]!;
+      const decorated = (run.attrs & DECORATIONS) !== 0;
+      if (list.length === 0 && !decorated) continue;
+      const color = override ?? this.runForeground(run, true);
+      for (const piece of list) {
+        // One column more on both sides: italics lean out of theirs.
+        if (piece.col > to || piece.col + piece.width < from) continue;
+        if (piece.kind === 1) this.paintGeometry(piece, y, override ?? (isFillGlyph(piece.cp) ? this.runForeground(run, false) : color));
+        else {
+          this.setFill(color);
+          this.paintPiece(piece, run.attrs, y);
+        }
       }
-      this.paintDecorations(run, y);
-    });
+      if (decorated) {
+        this.setFill(color);
+        this.paintDecorations(run, y);
+      }
+    }
+  }
+
+  /** The same geometric character `piece.count` times. */
+  private paintGeometry(piece: PaintPiece, y: number, color: number): void {
+    const { ctx } = this;
+    const { cp, count } = piece;
+    const x = piece.col * this.metrics.width;
+    const cw = (piece.width / count) * this.metrics.width;
+    const ch = this.metrics.height;
+    this.setFill(color);
+    const shade = shadeAlpha(cp);
+    if (shade > 0) {
+      ctx.globalAlpha = shade;
+      ctx.fillRect(x, y, count * cw, ch);
+      ctx.globalAlpha = 1;
+      return;
+    }
+    const rects = glyphRects(cp, cw, ch);
+    if (rects === null) {
+      for (let i = 0; i < count; i++) drawGlyph(ctx, cp, x + i * cw, y, cw, ch);
+      return;
+    }
+    for (let r = 0; r < rects.length; r += 4) {
+      const [left, top, w, h] = [rects[r]!, rects[r + 1]!, rects[r + 2]!, rects[r + 3]!];
+      if (left === 0 && w === cw) ctx.fillRect(x, y + top, count * cw, h);
+      else for (let i = 0; i < count; i++) ctx.fillRect(x + i * cw + left, y + top, w, h);
+    }
   }
 
   private paintPiece(piece: PaintPiece, attrs: number, y: number): void {
     const { ctx } = this;
     const { width: cw, baseline } = this.metrics;
     const style = (attrs & ATTRS.BOLD ? 1 : 0) | (attrs & ATTRS.ITALIC ? 2 : 0);
-    const { css, spacing } = this.fonts[style]!;
-    if (this.activeFont !== css) ctx.font = this.activeFont = css;
+    this.setStyle(style);
     const x = piece.col * cw;
 
     if (piece.kind === 0) {
-      if (Math.abs(spacing * piece.text.length) < 0.25) ctx.fillText(piece.text, x, y + baseline);
-      else if ("letterSpacing" in ctx) {
-        ctx.letterSpacing = `${spacing}px`;
+      const { spacing } = this.fonts[style]!;
+      // Behind a single character there is nothing to move.
+      const small = piece.text.length === 1 || Math.abs(spacing * piece.text.length) < 0.25;
+      if (small || this.canSpace) {
+        this.setSpacing(small ? 0 : spacing);
         ctx.fillText(piece.text, x, y + baseline);
-        ctx.letterSpacing = "0px";
       } else {
         const chars = [...piece.text];
         for (let i = 0; i < chars.length; i++) {
-          if (chars[i] !== " ") this.ctx.fillText(chars[i]!, x + i * cw, y + baseline);
+          if (chars[i] !== " ") ctx.fillText(chars[i]!, x + i * cw, y + baseline);
         }
       }
       return;
     }
 
-    // Fallback fonts ignore the grid: centre narrower glyphs, shrink wider ones.
-    const box = piece.width * cw;
-    const key = `${style}${piece.text}`;
-    let natural = this.glyphWidths.get(key);
-    if (natural === undefined) {
-      natural = ctx.measureText(piece.text).width;
-      if (this.glyphWidths.size >= MAX_CACHED_WIDTHS) this.glyphWidths.clear();
-      this.glyphWidths.set(key, natural);
+    if (piece.kind === 3) {
+      const box = cw * 2;
+      const { text } = piece;
+      const natural = this.naturalWidth(text[0]!, style);
+      let even = natural <= box + 0.5;
+      for (let i = 1; even && i < text.length; i++) even = this.naturalWidth(text[i]!, style) === natural;
+      // Some fonts move kana closer together, which only the width of the whole text tells.
+      if (even && text.length > 1) {
+        even = this.canSpace && Math.abs(this.naturalWidth(text, style) - natural * text.length) < 0.05;
+      }
+      if (even) {
+        this.setSpacing(text.length === 1 ? 0 : box - natural);
+        ctx.fillText(text, x + (box - natural) / 2, y + baseline);
+      } else for (let i = 0; i < text.length; i++) this.paintFitted(text[i]!, x + i * box, y, box, style);
+      return;
     }
+    this.paintFitted(piece.text, x, y, piece.width * cw, style);
+  }
+
+  private naturalWidth(text: string, style: number): number {
+    const widths = this.glyphWidths[style]!;
+    let natural = widths.get(text);
+    if (natural === undefined) {
+      this.setSpacing(0);
+      natural = this.ctx.measureText(text).width;
+      if (widths.size >= MAX_CACHED_WIDTHS) widths.clear();
+      widths.set(text, natural);
+    }
+    return natural;
+  }
+
+  /** Fallback fonts ignore the grid: centre narrower glyphs, shrink wider ones. */
+  private paintFitted(text: string, x: number, y: number, box: number, style: number): void {
+    const { ctx } = this;
+    const { baseline } = this.metrics;
+    const natural = this.naturalWidth(text, style);
+    this.setSpacing(0);
     if (natural <= box + 0.5) {
-      ctx.fillText(piece.text, x + (box - natural) / 2, y + baseline);
+      ctx.fillText(text, x + (box - natural) / 2, y + baseline);
       return;
     }
     const scale = box / natural;
@@ -806,7 +1042,7 @@ export class ClackTermSurface {
     // Shrink about the middle of the line so icons stay vertically centred.
     ctx.translate(x, y + baseline - (baseline * (1 - scale)) / 2);
     ctx.scale(scale, scale);
-    ctx.fillText(piece.text, 0, 0);
+    ctx.fillText(text, 0, 0);
     ctx.restore();
   }
 
@@ -864,7 +1100,7 @@ export class ClackTermSurface {
     const w = cells[col + 1] === "" ? cw * 2 : cw;
     const x = col * cw;
     const line = Math.max(1, Math.round(dpr));
-    ctx.fillStyle = cssColor(this.theme.cursor);
+    this.setFill(this.theme.cursor);
 
     if (!this.focused) {
       ctx.fillRect(x, y, w, line);
@@ -878,13 +1114,10 @@ export class ClackTermSurface {
     if (shape === "bar") ctx.fillRect(x, y, Math.max(1, Math.round(1.5 * dpr)), ch);
     else if (shape === "underline") ctx.fillRect(x, y + ch - 2 * line, w, 2 * line);
     else {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(x, y, w, ch);
-      ctx.clip();
-      ctx.fillRect(x, y, w, ch);
-      this.paintText(row, y, this.theme.cursorAccent);
-      ctx.restore();
+      this.within([x, y, w, ch], () => {
+        ctx.fillRect(x, y, w, ch);
+        this.paintText(row, y, this.theme.cursorAccent, col - 1, col + w / cw + 1);
+      });
     }
   }
 
@@ -916,12 +1149,14 @@ export class ClackTermSurface {
     if (dim) fg = mixRgb(fg, bg, 0.5);
     const minimum = this.options.minimumContrastRatio ?? 1;
     if (!adjust || minimum <= 1) return fg;
+    // Dim text is meant to recede, so it only has to meet half the ratio.
+    const wanted = dim ? minimum / 2 : minimum;
+    if (contrastRatio(fg, bg) >= wanted) return fg;
     // Both colours fit in 48 bits, leaving room for the dim flag in a double.
     const key = (fg * 0x1000000 + bg) * 2 + (dim ? 1 : 0);
     let result = this.contrastCache.get(key);
     if (result === undefined) {
-      // Dim text is meant to recede, so it only has to meet half the ratio.
-      result = ensureContrast(fg, bg, dim ? minimum / 2 : minimum);
+      result = ensureContrast(fg, bg, wanted);
       if (this.contrastCache.size >= MAX_CACHED_WIDTHS) this.contrastCache.clear();
       this.contrastCache.set(key, result);
     }
@@ -1368,7 +1603,9 @@ export class ClackTermSurface {
     this.wheelRemainder -= whole;
 
     const count = Math.min(Math.abs(whole), this.rows.length);
-    const local = event.shiftKey || event.altKey;
+    // On the primary screen, apps that enable mouse tracking for clicks still rely on
+    // terminal scrollback for wheel scrolling; only alternate-screen apps own the wheel.
+    const local = event.shiftKey || event.altKey || !this.frame.altScreen;
     if (this.tracking() > MOUSE_MODE.X10 && !local) {
       for (let i = 0; i < count; i++) this.report("down", whole > 0 ? "wheelUp" : "wheelDown", event);
     } else if (this.frame.altScreen && this.frame.mouseMode & MOUSE_MODE.ALT_SCROLL && !local && !this.options.disableStdin) {

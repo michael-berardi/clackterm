@@ -112,16 +112,34 @@ fn reading_position_holds_until_snapped() {
 #[test]
 fn a_synchronized_picture_is_whole() {
     let (hub, seen) = hub();
-    let s = run(&hub, "printf 'before'; sleep 0.1; printf '\\033[?2026h\\033[2J'; sleep 0.08; printf '\\033[Hafter\\033[?2026l'; read x");
+    // Drive the three phases with `read` instead of spawning `/bin/sleep`, whose
+    // process-launch latency plus macOS timer coalescing can exceed SYNC_LIMIT_MS (150 ms).
+    let s = run(&hub, "stty -echo; printf 'before'; read x; printf '\\033[?2026h\\033[2J'; read x; printf '\\033[Hafter\\033[?2026l'; read x");
+    until("before painted", || seen.frames.lock().unwrap().iter().any(|f| String::from_utf8_lossy(f).contains("before")));
+    s.send(b"\r".to_vec());
+    until("sync active", || s.term.lock().unwrap().sync_active());
+    let wait_start = std::time::monotonic_ns();
+    while std::time::monotonic_ns() - wait_start < 25_000_000 {
+        std::thread::yield_now();
+    }
+    s.send(b"\r".to_vec());
     until("after", || text(&s).contains("after"));
     until("painted", || seen.frames.lock().unwrap().iter().any(|f| String::from_utf8_lossy(f).contains("after")));
     // No frame may show the erased screen between the two.
     let frames = seen.frames.lock().unwrap();
+    let mut saw_before = false;
+    let mut saw_after = false;
     for (i, f) in frames.iter().enumerate() {
         let shown = String::from_utf8_lossy(f);
-        assert!(i == 0 || shown.contains("before") || shown.contains("after"), "frame {} is empty", i);
+        if shown.contains("after") {
+            saw_after = true;
+        } else if shown.contains("before") {
+            saw_before = true;
+        } else if saw_before && !saw_after {
+            panic!("frame {} showed an erased screen between before and after", i);
+        }
     }
-    drop(frames);
+    assert!(saw_after, "after was never painted");
     hub.shutdown();
 }
 

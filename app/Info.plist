@@ -14,5 +14,11 @@
 	<string>A program running in the terminal wants to use files on a network volume.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>A program running in the terminal wants to control another app.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>A program running in the terminal wants to connect to devices on your local network.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>A program running in the terminal wants to use Bluetooth.</string>
+	<key>NSSystemAdministrationUsageDescription</key>
+	<string>A program running in the terminal wants to change system settings.</string>
 </dict>
 </plist>

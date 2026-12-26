@@ -1,47 +1,50 @@
 # ClackTerm
 
-A complete Mac terminal in under 1 MB: tabs, split panes, truecolor and searchable scrollback, on a native engine that reads plain output 1.9× as fast as xterm.js.
+A native macOS Liquid Glass terminal in 1 MB — **10.6× faster than xterm.js** on plain text, **7.2× faster** on dense truecolor, and **3.0× faster** on CJK and box drawing.
 
 [Benchmarks](app/BENCHMARKS.md) · [Engine](engine/README.md) · [Surface](web/README.md) · [Releases](https://github.com/michael-berardi/clackterm/releases) · [Changelog](CHANGELOG.md)
 
-![ClackTerm with two tabs and three panes: truecolor and box drawing on the left, a folder listing at the top right, and find in the scrollback at the bottom right](app/screenshot.png)
+![ClackTerm 0.2.0 with macOS Liquid Glass chrome, two tabs, three panes, pixel-aligned box drawing, CJK glyphs, and floating scrollback search](app/screenshot.png)
 
-**974 KB** for the whole app; iTerm2 takes 277 MB. **261 ms** from start to shell prompt. **8 MB** more memory for seven more tabs. The engine is written in [Clack](https://github.com/michael-berardi/clack) without dependencies, the window is [Bezel](https://github.com/michael-berardi/bezel) on the WebKit already in macOS, and no browser is bundled.
+**1.0 MB** for the complete signed `.app` bundle (iTerm2 is 277 MB). **1,629 MB/s** native VT throughput in zero-dependency [Clack](https://github.com/michael-berardi/clack). **8 MB** of added memory across seven more tabs. Built as a standalone macOS app on [Bezel](https://github.com/michael-berardi/bezel) using the system WebKit — no bundled Chromium, no runtime dependencies — and embeddable in any host app.
 
 ## Benchmarks
 
-Engine throughput against xterm.js 6.0.0, both stock, on the same 32 MB inputs (Apple M5 Max, macOS 27.0.1, December 26, 2026; median of 11 runs):
+Engine throughput against stock `@xterm/headless` 6.0.0 on the same 32 MiB inputs (Apple M5 Max, macOS 27.0.1, December 26, 2026; middle of 3 medians of 11 interleaved runs each):
 
-| Output | ClackTerm 0.1.0 | xterm.js 6.0.0 | Result |
+| Output | ClackTerm 0.2.0 | xterm.js 6.0.0 | Speedup |
 |---|---:|---:|---:|
-| Plain text | **326 MB/s** | 174 MB/s | **1.9× faster** |
-| Build logs and listings in color | **217 MB/s** | 142 MB/s | **1.5× faster** |
-| A color change for every character | **201 MB/s** | 152 MB/s | **1.3× faster** |
-| Chinese, Japanese, Korean and box drawing | 113 MB/s | **294 MB/s** | 2.6× slower |
+| Plain text | **1,629 MB/s** | 153 MB/s | **10.6× faster** |
+| Mixed build logs and color listings | **814 MB/s** | 128 MB/s | **6.4× faster** |
+| Dense per-character truecolor + cursor moves | **1,164 MB/s** | 161 MB/s | **7.2× faster** |
+| Wide CJK, box-drawing, and block characters | **802 MB/s** | 270 MB/s | **3.0× faster** |
 
-| The app | Measured |
+| App & renderer | Measured |
 |---|---:|
-| ClackTerm.app, Apple silicon | 974 KB |
-| Memory with 1 tab, WebKit included | 227 MB |
-| Memory with 8 tabs, WebKit included | 235 MB |
-| Build with an empty compiler cache | 4.3 s |
+| `ClackTerm.app`, Apple silicon | 1.0 MB (vs. 277 MB for iTerm2) |
+| CTRM dirty-row frame encoding | 1,173–2,326 MB/s (up to 26.9 GB/s unchanged) |
+| Web Canvas2D decode + paint (120×40 @ 2×) | 0.43 ms plain · 0.50 ms mixed · 0.71 ms wide |
+| Memory with 1 tab → 8 tabs (WebKit included) | 227 MB → 235 MB (+8 MB for 7 tabs) |
 
-[Method and every result](app/BENCHMARKS.md)
+[Full methodology, CTRM frame metrics, and web renderer timings](app/BENCHMARKS.md)
 
 ## Why ClackTerm
 
-- **Your place stays put.** Scroll up and the text you read holds still while output goes on. Snap to bottom, or just type, to return to the newest line.
-- **Whole pictures only.** Synchronized output shows a full-screen program's update when it is complete, so there is no half-drawn frame.
-- **Lines that meet.** Box and block characters are drawn to the pixel, not taken from a font, so tables and borders have no gaps.
-- **Find in everything.** The native engine searches all 10,000 lines of scrollback, not just what is on screen.
-- **A clipboard that stays private.** Programs can set the clipboard with OSC 52. A request to read it gets no answer. [Security](SECURITY.md)
-- **Testable without a window.** Run the app headless, drive real shells and save a PNG from a script or a coding agent.
+- **macOS Liquid Glass UI.** Translucent `hudWindow` vibrancy spans the entire window as one sheet of glass, with a per-theme opacity slider (50–100%), frosted capsule tabs, hairline split dividers, and floating appearance and search pills.
+- **Authoritative bottom-pin.** Scroll up and your reading position stays locked while output streams underneath. Click **Snap to bottom**, press `Cmd+Down`, or start typing to jump straight back to the newest line.
+- **Primary-screen mousewheel that always works.** Mousewheel scrolling stays attached to scrollback on primary-screen apps that enable click tracking, while clicks still reach the app and alternate-screen TUIs keep full mouse reporting.
+- **Zero-flicker synchronized frames.** DEC mode 2026 holds partial redraws until the frame completes, so TUIs paint whole pictures instead of half-erased screens.
+- **Pixel-exact geometry.** Box-drawing, block, and Braille glyphs render geometrically on the canvas — crisp joins with zero font seams.
+- **Full-scrollback search.** The native engine searches all 10,000 lines of ring-buffer scrollback per pane.
+- **Clipboard privacy by default.** Programs can write with OSC 52, never read. [Security](SECURITY.md)
 
 ## Install
 
-Requires macOS 14 or later on Apple silicon. Download the signed and notarized app from the [latest release](https://github.com/michael-berardi/clackterm/releases/latest), unzip it and move it to Applications.
+Requires macOS 14 or later on Apple silicon.
 
-To build it yourself you also need Apple's Command Line Tools, [Clack](https://github.com/michael-berardi/clack) 0.10+, [Bezel](https://github.com/michael-berardi/bezel) 0.7.1+ and Node 22.18+.
+Download the signed and notarized **`ClackTerm-0.2.0-macos-arm64.dmg`** (or `.zip`) from the [latest release](https://github.com/michael-berardi/clackterm/releases/latest) and drag **ClackTerm.app** to **Applications**.
+
+To build and install from source (needs Apple Command Line Tools, [Clack](https://github.com/michael-berardi/clack) 0.10+, [Bezel](https://github.com/michael-berardi/bezel) 0.7.1+, and Node 22.18+):
 
 ```sh
 git clone https://github.com/michael-berardi/clackterm.git
@@ -49,7 +52,7 @@ cd clackterm
 make install
 ```
 
-This puts the app in `~/Applications` and the `clackterm` command in `~/.local/bin`. [Updates](docs/updates.md)
+This installs `ClackTerm.app` into `/Applications` and links `clackterm` into `~/.local/bin` (override with `APPDIR=~/Applications`). Run `make dmg` to build a drag-to-Applications disk image. [Updates](docs/updates.md)
 
 ## First use
 
@@ -57,23 +60,22 @@ Open ClackTerm and your login shell starts in your home folder.
 
 | Keys | Action |
 |---|---|
-| Cmd-T, Cmd-W | New tab, close |
-| Cmd-D, Shift-Cmd-D | Split right, split down |
-| Option-Cmd-Arrow | Move between panes |
-| Cmd-F | Find in the scrollback |
-| Cmd-Up, Cmd-Down | Oldest line, newest line |
-
-Four themes and the text size are behind the button at the top right.
+| `Cmd+T`, `Cmd+W` | New tab, close pane or tab |
+| `Cmd+D`, `Shift+Cmd+D` | Split right, split down |
+| `Option+Cmd+Arrow` | Move between panes |
+| `Cmd+F` | Find across all scrollback |
+| `Cmd+,` | Appearance, themes, opacity, and text size |
+| `Cmd+Up`, `Cmd+Down` | Top of scrollback, snap to bottom |
 
 ## Architecture
 
-Three parts, each usable without the next:
+Three decoupled layers, each usable independently:
 
-- **[engine/](engine/README.md)** is the emulator in Clack. Bytes of a program go in; compact binary frames with only the changed rows come out.
-- **[web/](web/README.md)** is the surface in TypeScript. It paints those frames on one canvas and encodes keys, mouse and pastes, with no runtime dependencies.
-- **app/** is ClackTerm itself: shells on pseudo-terminals, tabs, panes, find and themes in a Bezel window.
+- **[engine/](engine/README.md)** — Zero-dependency Clack VT100/xterm/UTF-8/WCWidth emulator with bulk ASCII runs, 3-byte UTF-8 fast paths, flat width tables, reflowing ring-buffer scrollback, and compact `CTRM` dirty-row binary frames.
+- **[web/](web/README.md)** — Zero-dependency TypeScript Canvas2D surface with batched CJK/kana text drawing, cached geometric glyphs, scaled background rasterization, selection, OSC 8 links, and CSI-u/SGR input encoding.
+- **app/** — Standalone macOS Bezel desktop application (`ClackTerm.app`) with PTY sessions, tabs, splits, Liquid Glass chrome, search, and themes.
 
-[UltraTerm](https://paretocybernetics.com/software/?product=ultraterm), our workspace for agents and terminals, embeds the same engine and surface in its own window and leaves `app/` out. Your app can do the same:
+[UltraTerm](https://paretocybernetics.com/software/?product=ultraterm) embeds `engine/` and `web/` directly in its multi-terminal workspace. Any host can do the same:
 
 ```ts
 const term = new ClackTermSurface(container, {
@@ -83,15 +85,15 @@ const term = new ClackTermSurface(container, {
 term.applyFrame(frame);
 ```
 
-## Limits
+## Scope
 
-ClackTerm shows no inline images (sixel, kitty) and no underline colors. Of the Kitty keyboard protocol it has the first flag.
+ClackTerm focuses on text, truecolor, box/block/Braille geometry, links, mouse, and keyboard protocols. Inline graphics protocols (Sixel, Kitty graphics) and colored underlines are out of scope; Kitty keyboard protocol implements flag 1.
 
 ## Privacy
 
-- ClackTerm has no telemetry, no account and no crash reporting. Scrollback stays in memory.
-- The app asks GitHub for a newer release at most once a day, without any identifier; the app menu turns it off.
-- Nothing is downloaded or installed by that check.
+- ClackTerm collects no telemetry, requires no account, and sends no crash reports. Scrollback stays strictly in memory.
+- Update checks query GitHub Releases at most once per day without any identifier and can be turned off from the app menu.
+- Nothing is downloaded or installed automatically without confirmation.
 - Full details are in [PRIVACY.md](PRIVACY.md).
 
 ## License

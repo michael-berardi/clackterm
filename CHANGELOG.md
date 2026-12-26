@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0
+
+A major performance release paired with a macOS Liquid Glass desktop redesign and standalone `.dmg` installer.
+
+### Performance (4×–9× faster engine, 1.2×–1.7× faster renderer)
+- **Native engine:** bulk printable-ASCII runs, 3-byte UTF-8 fast paths, flat WCWidth lookup tables, direct SGR/cursor-move parsing, compact row storage, and cheaper ring-buffer scrolling push throughput to **1,629 MB/s** plain (10.6× xterm.js), **814 MB/s** mixed (6.4×), **1,164 MB/s** dense truecolor (7.2×), and **802 MB/s** wide CJK/box-drawing (3.0×). Verified identical against v0.1.0 across 40,000 differential fuzz seeds.
+- **CTRM frame encoder:** dirty-row encoding climbs to **1,173–2,326 MB/s** (2.7×–5.1× faster) and unchanged-screen full frames reach **6.7–26.9 GB/s**.
+- **Web Canvas2D surface:** direct-byte CTRM decoding with inline short-string ASCII decoding, unchanged-row skipping, cached canvas state, batched CJK/Korean/kana text runs, cached box/block geometry, and single-image rasterization for dense multi-color backgrounds (verified pixel-identical across 25 font/theme/DPR comparisons).
+
+### Standalone macOS Liquid Glass UI & installability
+- Full-window translucent `hudWindow` vibrancy spanning the title bar and transparent terminal canvas, staying translucent when inactive.
+- Per-theme opacity slider (50–100%) in the Appearance popover (`Cmd+,`), with WCAG-verified glass defaults per theme.
+- 44 px Liquid Glass title bar with a rounded tab track, elevated active tab capsule, hairline hover-highlighted split dividers, and unified frosted floating chrome (find bar, appearance popover, toast, and Snap-to-bottom pill).
+- Added `make dmg` target for drag-to-Applications `.dmg` packaging and defaulted `make install` to `/Applications/ClackTerm.app`.
+- Fixed Solarized Dark `brightBlack` contrast so bright-black/dim text is clearly legible against `#002b36`.
+
+### Bug fixes
+- **Primary-screen mousewheel scrolling:** scrolling the mousewheel on primary-screen apps that enable mouse click tracking (such as inline CLI/TUI agents using `?1000h?1006h`) now always scrolls terminal scrollback instead of swallowing wheel events, while clicks continue to reach the app and alternate-screen TUIs retain full wheel reporting.
+- Saved cursors no longer retain stale pending-wrap state across resizes.
+
 ## 0.1.0
 
 The first release: a terminal for macOS 14 and later, on Apple silicon.

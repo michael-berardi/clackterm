@@ -2,7 +2,7 @@
 // that a frame never shows a half-drawn screen and holds only rows that look different.
 
 use crate::cell:: {
-    get_u16, next_run, pack_row, push_u16, push_u32, PACKED_HEAD, RUN_HEAD
+    push_u16, push_u32, Packer, ROW_HEAD
 };
 use crate::terminal::Terminal;
 
@@ -38,8 +38,10 @@ pub struct Head {
 }
 
 pub struct View {
-    /// Packed rows of the last finished picture.
+    /// Rows of the last finished picture as in a frame, each with the numbers of its links behind it.
     rows: Vec<Vec<u8>>,
+    /// How much of each row goes into the frame.
+    wire: Vec<usize>,
     unsent: Vec<bool>,
     head: Option<Head>,
     sent_head: Option<Head>,
@@ -47,24 +49,29 @@ pub struct View {
     stale: Vec<bool>,
     all_stale: bool,
     touched: bool,
-    scratch: Vec<u8>,
+    packer: Packer,
     seq: u32,
     pub title: bool,
     pub bell: bool,
     pub sync_flush: bool,
 }
 
+fn empty_rows(rows: usize) -> Vec<Vec<u8>> {
+    (0..rows).map(|v| vec![(v & 0xff) as u8, (v >> 8) as u8, 2, 0, 0]).collect()
+}
+
 impl View {
     pub fn new(rows: usize) -> View {
         View {
-            rows: vec![vec![0, 0, 0]; rows],
+            rows: empty_rows(rows),
+            wire: vec![ROW_HEAD; rows],
             unsent: vec![true; rows],
             head: None,
             sent_head: None,
             stale: vec![false; rows],
             all_stale: true,
             touched: true,
-            scratch: Vec::new(),
+            packer: Packer::new(),
             seq: 0,
             title: false,
             bell: false,
@@ -73,7 +80,8 @@ impl View {
     }
 
     pub fn resize(&mut self, rows: usize) {
-        self.rows = vec![vec![0, 0, 0]; rows];
+        self.rows = empty_rows(rows);
+        self.wire = vec![ROW_HEAD; rows];
         self.unsent = vec![true; rows];
         self.stale = vec![false; rows];
         self.touch_all();
@@ -150,14 +158,16 @@ impl Terminal {
             self.view.stale[v] = false;
             if v < self.offset {
                 let at = self.history.len() - self.offset + v;
-                self.view.scratch.clear();
-                self.view.scratch.extend_from_slice(self.history.row(at));
+                self.view.packer.frame_packed(v, self.history.row(at));
             } else {
-                let row = &self.screen[v - self.offset];
-                pack_row(&row.cells, row.wrapped, &self.graphemes, &mut self.view.scratch);
+                self.view.packer.frame_row(v, self.screen.at(v - self.offset), &self.graphemes);
             }
-            if self.view.scratch != self.view.rows[v] {
-                std::mem::swap(&mut self.view.scratch, &mut self.view.rows[v]);
+            let new = self.view.packer.bytes();
+            if new != &self.view.rows[v][..] {
+                let row = &mut self.view.rows[v];
+                row.clear();
+                row.extend_from_slice(new);
+                self.view.wire[v] = self.view.packer.wire;
                 self.view.unsent[v] = true;
             }
         }
@@ -232,7 +242,7 @@ impl Terminal {
         for v in 0..self.rows {
             if full || self.view.unsent[v] {
                 count += 1;
-                size += self.view.rows[v].len() + 2;
+                size += self.view.wire[v];
             }
         }
         let mut out: Vec<u8> = Vec::with_capacity(size);
@@ -260,7 +270,7 @@ impl Terminal {
         out.extend_from_slice(title);
         for v in 0..self.rows {
             if full || self.view.unsent[v] {
-                push_row(&mut out, v, &self.view.rows[v]);
+                out.extend_from_slice(&self.view.rows[v][..self.view.wire[v]]);
                 self.view.unsent[v] = false;
             }
         }
@@ -280,21 +290,4 @@ fn clipped(session_id: &str) -> &[u8] {
         end -= 1;
     }
     & b[..end]
-}
-
-fn push_row(out: &mut Vec<u8>, index: usize, row: &[u8]) {
-    let runs = get_u16(row, 1);
-    push_u16(out, index);
-    out.push(if runs == 0 {
-        row[0] | 2
-    } else {
-        row[0]
-    });
-    push_u16(out, runs);
-    let mut at = PACKED_HEAD;
-    while at < row.len() {
-        let end = at + RUN_HEAD + get_u16(row, at + 14);
-        out.extend_from_slice(&row[at..end]);
-        at = next_run(row, at);
-    }
 }

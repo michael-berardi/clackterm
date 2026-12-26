@@ -2,7 +2,7 @@
 # Needs macOS with Apple's command line tools, Clack 0.10+, Bezel 0.7.1+ and Node 22.18+ (for the page's bundler only).
 
 PREFIX ?= $(HOME)/.local
-APPDIR ?= $(HOME)/Applications
+APPDIR ?= /Applications
 CLACK ?= clack
 BEZEL ?= bezel
 BEZEL_SDK ?= $(abspath $(dir $(shell command -v $(BEZEL)))/../share/bezel)
@@ -11,7 +11,7 @@ OUT := app/build
 SDK := $(CURDIR)/$(OUT)/sdk
 ESBUILD := web/node_modules/.bin/esbuild
 
-.PHONY: all build bundle test bench install uninstall clean page sdk icon
+.PHONY: all build bundle dmg test bench install uninstall clean page sdk icon
 
 all: bundle
 
@@ -20,6 +20,14 @@ build: page sdk
 
 bundle: page sdk
 	BEZEL_HOME="$(SDK)" $(BEZEL) build --release -o $(OUT)/ClackTerm.app app
+
+dmg: bundle
+	rm -rf $(OUT)/dmg-stage $(OUT)/ClackTerm.dmg
+	mkdir -p $(OUT)/dmg-stage
+	ditto $(OUT)/ClackTerm.app $(OUT)/dmg-stage/ClackTerm.app
+	ln -s /Applications $(OUT)/dmg-stage/Applications
+	hdiutil create -volname "ClackTerm" -srcfolder $(OUT)/dmg-stage -ov -format UDZO $(OUT)/ClackTerm.dmg >/dev/null
+	rm -rf $(OUT)/dmg-stage
 
 $(ESBUILD): web/package-lock.json
 	cd web && npm ci --no-audit --no-fund

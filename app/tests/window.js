@@ -107,6 +107,31 @@ await wait("one pane", () => app.state().tabs[0].panes.length === 1);
 equal("active pane", app.state().tabs[0].activePane, kept);
 equal("keyboard", document.querySelector(".pane[data-active]").contains(document.activeElement), true);
 
+// The terminal lets the glass of the window through, more or less of it.
+const clear = () => {
+  const canvas = document.querySelector(".pane[data-active] canvas");
+  return canvas.getContext("2d").getImageData(canvas.width - 2, canvas.height - 2, 1, 1).data[3] === 0;
+};
+const tint = () => getComputedStyle(document.body).backgroundColor;
+await wait("a clear canvas", clear);
+const glass = app.state().opacity;
+equal("glass", glass >= 72 && glass < 100 && tint() !== "rgb(0, 0, 0)", true);
+await app.run("settings");
+const looks = document.getElementById("looks");
+equal("appearance", [looks.hidden, document.activeElement.dataset.theme], [false, app.state().theme]);
+const slider = document.getElementById("opacity");
+slider.value = "100";
+slider.dispatchEvent(new Event("input"));
+equal("solid", [app.state().opacity, document.getElementById("opaque").textContent], [100, "100%"]);
+await app.run("theme:solarized-dark");
+equal("each theme has its own opacity", app.state().opacity < 100, true);
+await app.run("theme:pareto-dark");
+equal("the opacity is kept", app.state().opacity, 100);
+slider.value = String(glass);
+slider.dispatchEvent(new Event("input"));
+key("Escape", { metaKey: false });
+equal("closed appearance", [looks.hidden, document.querySelector(".pane[data-active]").contains(document.activeElement)], [true, true]);
+
 // Themes and size.
 await app.run("theme:pareto-light");
 equal("theme", [app.state().theme, getComputedStyle(document.documentElement).getPropertyValue("--bg")], ["pareto-light", "#ffffff"]);

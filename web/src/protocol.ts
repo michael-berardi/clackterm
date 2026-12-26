@@ -113,6 +113,38 @@ export class FrameDecodeError extends Error {
 
 const UTF8 = new TextDecoder("utf-8", { ignoreBOM: true });
 
+const ASCII: readonly string[] = Array.from({ length: 128 }, (_, code) => String.fromCharCode(code));
+
+/** Text of `bytes[from..to]`. Short runs are read here: calling TextDecoder costs more than they do. */
+function readUtf8(bytes: Uint8Array, from: number, to: number): string {
+  if (to - from === 1 && bytes[from]! < 0x80) return ASCII[bytes[from]!]!;
+  if (to - from > 24) return UTF8.decode(bytes.subarray(from, to));
+  let text = "";
+  for (let i = from; i < to; ) {
+    const a = bytes[i]!;
+    if (a < 0x80) {
+      text += ASCII[a]!;
+      i++;
+      continue;
+    }
+    const b = i + 1 < to ? bytes[i + 1]! : 0;
+    if (a >= 0xc2 && a < 0xe0 && (b & 0xc0) === 0x80) {
+      text += String.fromCharCode(((a & 0x1f) << 6) | (b & 0x3f));
+      i += 2;
+      continue;
+    }
+    const c = i + 2 < to ? bytes[i + 2]! : 0;
+    const unit = ((a & 0x0f) << 12) | ((b & 0x3f) << 6) | (c & 0x3f);
+    if ((a & 0xf0) !== 0xe0 || (b & 0xc0) !== 0x80 || (c & 0xc0) !== 0x80 || unit < 0x800 || (unit & 0xf800) === 0xd800) {
+      // Four bytes, or not valid.
+      return UTF8.decode(bytes.subarray(from, to));
+    }
+    text += String.fromCharCode(unit);
+    i += 3;
+  }
+  return text;
+}
+
 /** Decode one CTRM v1 frame. Throws `FrameDecodeError` on malformed input. */
 export function decodeFrame(buf: ArrayBuffer | Uint8Array): DecodedFrame {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -142,18 +174,7 @@ export function decodeFrame(buf: ArrayBuffer | Uint8Array): DecodedFrame {
     need(length, what);
     const start = pos;
     pos += length;
-    // Short ASCII runs are the common case and beat TextDecoder's call overhead.
-    if (length <= 24) {
-      let ascii = "";
-      let i = start;
-      for (; i < pos; i++) {
-        const byte = bytes[i]!;
-        if (byte > 0x7f) break;
-        ascii += String.fromCharCode(byte);
-      }
-      if (i === pos) return ascii;
-    }
-    return UTF8.decode(bytes.subarray(start, pos));
+    return readUtf8(bytes, start, pos);
   };
 
   const flags = bytes[5]!;
@@ -171,27 +192,30 @@ export function decodeFrame(buf: ArrayBuffer | Uint8Array): DecodedFrame {
   const dirtyRows: DecodedRow[] = [];
   for (let r = 0; r < dirtyRowCount; r++) {
     need(5, "row header");
-    const row = view.getUint16(pos, true);
+    const row = bytes[pos]! | (bytes[pos + 1]! << 8);
     const rowFlags = bytes[pos + 2]!;
-    const runCount = view.getUint16(pos + 3, true);
+    const runCount = bytes[pos + 3]! | (bytes[pos + 4]! << 8);
     pos += 5;
     if (row >= rows) throw new FrameDecodeError(`row index ${row} outside ${rows} rows`);
     const runs: DecodedRun[] = [];
     for (let i = 0; i < runCount; i++) {
-      need(16, "run header");
-      const startCol = view.getUint16(pos, true);
-      const cellCount = view.getUint16(pos + 2, true);
-      const fg = view.getUint32(pos + 4, true);
-      const bg = view.getUint32(pos + 8, true);
-      const attrs = view.getUint16(pos + 12, true);
-      const textLen = view.getUint16(pos + 14, true);
+      if (pos + 16 > size) need(16, "run header");
+      const startCol = bytes[pos]! | (bytes[pos + 1]! << 8);
+      const cellCount = bytes[pos + 2]! | (bytes[pos + 3]! << 8);
+      const fg = (bytes[pos + 4]! | (bytes[pos + 5]! << 8) | (bytes[pos + 6]! << 16) | (bytes[pos + 7]! << 24)) >>> 0;
+      const bg = (bytes[pos + 8]! | (bytes[pos + 9]! << 8) | (bytes[pos + 10]! << 16) | (bytes[pos + 11]! << 24)) >>> 0;
+      const attrs = bytes[pos + 12]! | (bytes[pos + 13]! << 8);
+      const textLen = bytes[pos + 14]! | (bytes[pos + 15]! << 8);
       pos += 16;
       if (startCol + cellCount > cols) {
         throw new FrameDecodeError(
           `run ${startCol}+${cellCount} on row ${row} exceeds ${cols} columns`,
         );
       }
-      runs.push({ startCol, cellCount, fg, bg, attrs, text: readText(textLen, "run text") });
+      if (pos + textLen > size) need(textLen, "run text");
+      const text = textLen === 0 ? "" : readUtf8(bytes, pos, pos + textLen);
+      pos += textLen;
+      runs.push({ startCol, cellCount, fg, bg, attrs, text });
     }
     dirtyRows.push({ row, wrapped: (rowFlags & ROW_FLAGS.WRAPPED) !== 0, runs });
   }
@@ -277,17 +301,18 @@ export function resolveColor(
   }
 }
 
-function channelLuminance(value: number): number {
+/** Linear light of every channel value. */
+const LINEAR = Float64Array.from({ length: 256 }, (_, value) => {
   const s = value / 255;
   return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-}
+});
 
 /** WCAG relative luminance of `0xRRGGBB`. */
 export function relativeLuminance(rgb: number): number {
   return (
-    0.2126 * channelLuminance((rgb >>> 16) & 0xff) +
-    0.7152 * channelLuminance((rgb >>> 8) & 0xff) +
-    0.0722 * channelLuminance(rgb & 0xff)
+    0.2126 * LINEAR[(rgb >>> 16) & 0xff]! +
+    0.7152 * LINEAR[(rgb >>> 8) & 0xff]! +
+    0.0722 * LINEAR[rgb & 0xff]!
   );
 }
 

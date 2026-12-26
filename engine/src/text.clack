@@ -4,7 +4,7 @@
 // of the viewport is `v - viewport_offset`.
 
 use crate::cell:: {
-    get_u16, next_run, packed_wrapped, run_link, to_char, utf8_at, PACKED_HEAD, RUN_HEAD
+    char_at, get_u16, next_run, packed_wrapped, run_link, to_char, ALONE, PACKED_HEAD, RUN_HEAD, WIDES
 };
 use crate::terminal::Terminal;
 
@@ -36,7 +36,7 @@ impl Terminal {
         if at < above {
             packed_wrapped(self.history.row(at))
         } else {
-            at < above + self.rows && self.screen[at - above].wrapped
+            at < above + self.rows && self.screen.at(at - above).wrapped
         }
     }
 
@@ -53,20 +53,23 @@ impl Terminal {
                 let columns = get_u16(row, run + 2);
                 let from = run + RUN_HEAD;
                 let end = from + get_u16(row, run + 14);
-                let alone = row[end + 2] == 1;
+                let kind = row[end + 2];
+                let width = if kind & ALONE != 0 {
+                    columns
+                } else if kind & WIDES != 0 {
+                    2
+                } else {
+                    1
+                };
                 let mut i = from;
                 let mut col = start;
                 while i < end {
-                    let (ch, size) = utf8_at(row, i);
+                    let (ch, size) = char_at(row, i, kind);
                     out.push(Letter {
-                        ch: ch, row: at, col: col, width: if alone {
-                            columns
-                        } else {
-                            1
-                        }
+                        ch: ch, row: at, col: col, width: width
                     });
-                    if !alone {
-                        col += 1;
+                    if kind & ALONE == 0 {
+                        col += width;
                     }
                     i += size;
                 }
@@ -75,9 +78,9 @@ impl Terminal {
             }
             return;
         }
-        let row = &self.screen[at - above];
+        let row = self.screen.at(at - above);
         for col in 0..row.used() {
-            let cell = row.cells[col];
+            let cell = row.cell(col);
             if cell.is_spacer() {
                 continue;
             }
@@ -259,7 +262,7 @@ impl Terminal {
         }
         let mut link: u16 = 0;
         if row >= self.offset {
-            link = self.screen[row - self.offset].cells[col].link;
+            link = self.screen.at(row - self.offset).cell(col).link;
         } else {
             let packed = self.history.row(self.history.len() - self.offset + row);
             let mut at = PACKED_HEAD;

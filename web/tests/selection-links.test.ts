@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ATTRS } from "../src/protocol.ts";
-import { boxArms, drawGlyph, isGeometricGlyph, type GlyphContext } from "../src/glyphs.ts";
+import { boxArms, drawGlyph, glyphRects, isGeometricGlyph, shadeAlpha, type GlyphContext } from "../src/glyphs.ts";
 import { detectLinks, findUrls, hyperlinkSpanAt, isSafeLink, linkAt } from "../src/links.ts";
 import {
   extractSelectionText, lineRangeAt, selectedColumns, unionRange, wordRangeAt, type SelectionLine,
@@ -142,4 +142,17 @@ test("complementary blocks tile the cell exactly", () => {
     assert.equal(area(a!) + area(b!), 15 * 33);
   }
   assert.equal(isGeometricGlyph(0x25a0), false);
+});
+
+test("glyph rectangles are what drawGlyph draws, for every cell size", () => {
+  // More sizes than are remembered, twice.
+  for (let round = 0; round < 2; round++) {
+    for (let w = 7; w < 19; w++) {
+      for (const cp of [0x2500, 0x254b, 0x256c, 0x2504, 0x2584, 0x258f, 0x259f, 0x28ff]) {
+        assert.deepEqual(rects(cp, w, w * 2 + 1).flat(), [...glyphRects(cp, w, w * 2 + 1)!]);
+      }
+    }
+  }
+  for (const cp of [0x256d, 0x2571, 0x2592, 0xe0b0, 0x41]) assert.equal(glyphRects(cp, 8, 17), null);
+  assert.deepEqual([0x2590, 0x2591, 0x2592, 0x2593, 0x2594].map(shadeAlpha), [0, 0.25, 0.5, 0.75, 0]);
 });

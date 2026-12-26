@@ -42,3 +42,15 @@ npm run build:browser-check  # then serve this folder and open tests/browser/ind
 ```
 
 The browser page shows `PASS` or lists each failed check. Unit tests need Node 22.18 or newer.
+
+## Benchmark
+
+Decoding and painting of frames from the engine, compared with another version of this package:
+
+```sh
+mkdir -p dist/bench
+(cd ../engine/bench && clack run -- dump ../../web/dist/bench)
+BASE=/path/to/other/web/src/index.ts npm run build:bench   # then open tests/bench/index.html
+```
+
+In the page's console, `bench("dense")` times one kind of frame (`plain`, `mixed`, `dense`, `wide`, or all without a name) and `pixels()` counts the values in which the pictures of the two versions differ.

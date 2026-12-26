@@ -28,9 +28,21 @@ const WIDE: readonly number[] = [
 
 const ZERO_WIDTH = /^[\p{Mn}\p{Me}\p{Cf}\u1160-\u11ff]$/u;
 
+/** Widths of the BMP that were asked for, plus 1; 0 is not known yet. */
+const seenWidths = new Uint8Array(0x10000);
+
 /** 0 for combining marks and format characters, 2 for wide, else 1. */
 export function charWidth(cp: number): 0 | 1 | 2 {
   if (cp < 0x300) return 1;
+  if (cp > 0xffff) return findWidth(cp);
+  const seen = seenWidths[cp]!;
+  if (seen !== 0) return (seen - 1) as 0 | 1 | 2;
+  const width = findWidth(cp);
+  seenWidths[cp] = width + 1;
+  return width;
+}
+
+function findWidth(cp: number): 0 | 1 | 2 {
   if (ZERO_WIDTH.test(String.fromCodePoint(cp))) return 0;
   if (cp < 0x1100) return 1;
   let low = 0;
@@ -47,6 +59,15 @@ export function charWidth(cp: number): 0 | 1 | 2 {
 const ZWJ = 0x200d;
 const isRegional = (cp: number): boolean => cp >= 0x1f1e6 && cp <= 0x1f1ff;
 const isSkinTone = (cp: number): boolean => cp >= 0x1f3fb && cp <= 0x1f3ff;
+
+/** Only characters of one column that never join another: printable ones below U+0300 without the soft hyphen. */
+export function isPlainText(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x20 || unit >= 0x250 || (unit >= 0x7f && unit < 0xa0) || unit === 0xad) return false;
+  }
+  return true;
+}
 
 /** Split run text into cells whose widths never exceed `cellCount` in total. */
 export function splitCells(text: string, cellCount: number): TextCell[] {
@@ -118,6 +139,10 @@ export function rowCells(runs: readonly RunText[], cols: number): string[] {
   const out = new Array<string>(cols).fill(" ");
   for (const run of runs) {
     let col = run.startCol;
+    if (run.text.length === run.cellCount && col + run.cellCount <= cols && isPlainText(run.text)) {
+      for (let i = 0; i < run.cellCount; i++) out[col + i] = run.text[i]!;
+      continue;
+    }
     for (const cell of splitCells(run.text, run.cellCount)) {
       if (col >= cols) break;
       out[col] = cell.text;

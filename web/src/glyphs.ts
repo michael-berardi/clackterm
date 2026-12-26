@@ -58,6 +58,40 @@ export function lineThickness(cellHeight: number): number {
   return Math.max(1, Math.round(cellHeight / 16));
 }
 
+/** Rectangles as x, y, width, height after each other, relative to the cell. */
+type Rects = number[];
+
+const geometry = new Map<number, Map<number, Rects | null>>();
+
+/**
+ * The whole-pixel rectangles that make up `cp` in a cell of `w` by `h`, as x, y, width, height after each other.
+ * Null when it is not made of solid rectangles: shades, arcs, diagonals, triangles and characters of the font.
+ */
+export function glyphRects(cp: number, w: number, h: number): readonly number[] | null {
+  const size = w * 0x10000 + h;
+  let known = geometry.get(size);
+  if (known === undefined) {
+    // One entry per cell size in use; fonts and pixel ratios that are gone do not stay.
+    if (geometry.size >= 8) geometry.clear();
+    geometry.set(size, (known = new Map()));
+  }
+  let rects = known.get(cp);
+  if (rects === undefined) known.set(cp, (rects = makeRects(cp, w, h)));
+  return rects;
+}
+
+function makeRects(cp: number, w: number, h: number): Rects | null {
+  if (cp >= 0x2500 && cp <= 0x257f) return boxRects(cp, w, h);
+  if (cp >= 0x2580 && cp <= 0x259f) return cp >= 0x2591 && cp <= 0x2593 ? null : blockRects(cp, w, h);
+  if (cp >= 0x2800 && cp <= 0x28ff) return brailleRects(cp - 0x2800, w, h);
+  return null;
+}
+
+/** Part of the colour that a shade character lets through, or 0 for all other characters. */
+export function shadeAlpha(cp: number): number {
+  return cp >= 0x2591 && cp <= 0x2593 ? (cp - 0x2590) / 4 : 0;
+}
+
 /**
  * Draw `cp` into the cell at (x, y). All arguments must be integers. Uses the
  * current `fillStyle`; returns false when the codepoint is not geometric.
@@ -70,16 +104,34 @@ export function drawGlyph(
   w: number,
   h: number,
 ): boolean {
-  if (cp >= 0x2500 && cp <= 0x257f) drawBox(ctx, cp, x, y, w, h);
-  else if (cp >= 0x2580 && cp <= 0x259f) drawBlock(ctx, cp, x, y, w, h);
-  else if (cp >= 0x2800 && cp <= 0x28ff) drawBraille(ctx, cp - 0x2800, x, y, w, h);
-  else if (cp >= 0xe0b0 && cp <= 0xe0b3) drawPowerline(ctx, cp, x, y, w, h);
-  else return false;
+  if (!isGeometricGlyph(cp)) return false;
+  const shade = shadeAlpha(cp);
+  if (shade > 0) {
+    const alpha = ctx.globalAlpha;
+    ctx.globalAlpha = alpha * shade;
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.fill();
+    ctx.globalAlpha = alpha;
+    return true;
+  }
+  const rects = glyphRects(cp, w, h);
+  if (rects === null) {
+    if (cp <= 0x257f) drawCurve(ctx, cp, x, y, w, h);
+    else drawPowerline(ctx, cp, x, y, w, h);
+  } else if (rects.length > 0) {
+    // One path, one fill: overlapping arms never blend twice at partial alpha.
+    ctx.beginPath();
+    for (let i = 0; i < rects.length; i += 4) ctx.rect(x + rects[i]!, y + rects[i + 1]!, rects[i + 2]!, rects[i + 3]!);
+    ctx.fill();
+  }
   return true;
 }
 
-function drawBox(ctx: GlyphContext, cp: number, x: number, y: number, w: number, h: number): void {
+/** Straight box characters and dashes; null for arcs and diagonals. */
+function boxRects(cp: number, w: number, h: number): Rects | null {
   const t = lineThickness(h);
+  const out: Rects = [];
   const dash = DASHES[cp];
   if (dash) {
     const [count, heavy, vertical] = dash;
@@ -87,32 +139,31 @@ function drawBox(ctx: GlyphContext, cp: number, x: number, y: number, w: number,
     const across = Math.floor(((vertical ? w : h) - thick) / 2);
     const length = vertical ? h : w;
     const gap = Math.max(1, Math.round((length / count) * 0.3));
-    ctx.beginPath();
     for (let i = 0; i < count; i++) {
       const from = Math.round((i * length) / count) + (gap >> 1);
       const size = Math.max(1, Math.round(((i + 1) * length) / count) - gap + (gap >> 1) - from);
-      if (vertical) ctx.rect(x + across, y + from, thick, size);
-      else ctx.rect(x + from, y + across, size, thick);
+      if (vertical) out.push(across, from, thick, size);
+      else out.push(from, across, size, thick);
     }
-    ctx.fill();
-    return;
+    return out;
   }
-
+  const arms = boxArms(cp);
+  if (!arms) return null;
   const vx = Math.floor((w - t) / 2);
   const hy = Math.floor((h - t) / 2);
-  const arms = boxArms(cp);
-  if (arms) {
-    const [up, right, down, left] = arms;
-    // One path, one fill: overlapping arms never blend twice at partial alpha.
-    ctx.beginPath();
-    arm(right, hy, t, up, down, left, vx, w, true, (a, b, c, d) => ctx.rect(x + a, y + c, b - a, d));
-    arm(left, hy, t, up, down, right, vx, w, false, (a, b, c, d) => ctx.rect(x + a, y + c, b - a, d));
-    arm(down, vx, t, left, right, up, hy, h, true, (a, b, c, d) => ctx.rect(x + c, y + a, d, b - a));
-    arm(up, vx, t, left, right, down, hy, h, false, (a, b, c, d) => ctx.rect(x + c, y + a, d, b - a));
-    ctx.fill();
-    return;
-  }
+  const [up, right, down, left] = arms;
+  arm(right, hy, t, up, down, left, vx, w, true, (a, b, c, d) => out.push(a, c, b - a, d));
+  arm(left, hy, t, up, down, right, vx, w, false, (a, b, c, d) => out.push(a, c, b - a, d));
+  arm(down, vx, t, left, right, up, hy, h, true, (a, b, c, d) => out.push(c, a, d, b - a));
+  arm(up, vx, t, left, right, down, hy, h, false, (a, b, c, d) => out.push(c, a, d, b - a));
+  return out;
+}
 
+/** Arcs and diagonals. */
+function drawCurve(ctx: GlyphContext, cp: number, x: number, y: number, w: number, h: number): void {
+  const t = lineThickness(h);
+  const vx = Math.floor((w - t) / 2);
+  const hy = Math.floor((h - t) / 2);
   ctx.strokeStyle = ctx.fillStyle;
   ctx.lineWidth = t;
   ctx.lineCap = "butt";
@@ -184,55 +235,42 @@ function arm(
   else emit(...span(back), cross, t);
 }
 
-function drawBlock(ctx: GlyphContext, cp: number, x: number, y: number, w: number, h: number): void {
-  if (cp >= 0x2591 && cp <= 0x2593) {
-    const alpha = ctx.globalAlpha;
-    ctx.globalAlpha = alpha * ((cp - 0x2590) / 4);
-    ctx.beginPath();
-    ctx.rect(x, y, w, h);
-    ctx.fill();
-    ctx.globalAlpha = alpha;
-    return;
-  }
+function blockRects(cp: number, w: number, h: number): Rects {
   const eighthW = (n: number): number => Math.max(1, Math.round((w * n) / 8));
   const eighthH = (n: number): number => Math.max(1, Math.round((h * n) / 8));
-  ctx.beginPath();
-  if (cp === 0x2580) ctx.rect(x, y, w, eighthH(4));
-  else if (cp <= 0x2588) {
+  if (cp === 0x2580) return [0, 0, w, eighthH(4)];
+  if (cp <= 0x2588) {
     // Lower blocks measure from the top so ▄ starts exactly where ▀ ends.
     const top = cp === 0x2588 ? 0 : Math.min(h - 1, Math.round((h * (0x2588 - cp)) / 8));
-    ctx.rect(x, y + top, w, h - top);
-  } else if (cp <= 0x258f) ctx.rect(x, y, eighthW(0x2590 - cp), h);
-  else if (cp === 0x2590) ctx.rect(x + eighthW(4), y, w - eighthW(4), h);
-  else if (cp === 0x2594) ctx.rect(x, y, w, eighthH(1));
-  else if (cp === 0x2595) ctx.rect(x + w - eighthW(1), y, eighthW(1), h);
-  else {
-    const mask = QUADRANTS[cp - 0x2596]!;
-    const mx = eighthW(4);
-    const my = eighthH(4);
-    if (mask & 1) ctx.rect(x, y, mx, my);
-    if (mask & 2) ctx.rect(x + mx, y, w - mx, my);
-    if (mask & 4) ctx.rect(x, y + my, mx, h - my);
-    if (mask & 8) ctx.rect(x + mx, y + my, w - mx, h - my);
+    return [0, top, w, h - top];
   }
-  ctx.fill();
+  if (cp <= 0x258f) return [0, 0, eighthW(0x2590 - cp), h];
+  if (cp === 0x2590) return [eighthW(4), 0, w - eighthW(4), h];
+  if (cp === 0x2594) return [0, 0, w, eighthH(1)];
+  if (cp === 0x2595) return [w - eighthW(1), 0, eighthW(1), h];
+  const out: Rects = [];
+  const mask = QUADRANTS[cp - 0x2596]!;
+  const mx = eighthW(4);
+  const my = eighthH(4);
+  if (mask & 1) out.push(0, 0, mx, my);
+  if (mask & 2) out.push(mx, 0, w - mx, my);
+  if (mask & 4) out.push(0, my, mx, h - my);
+  if (mask & 8) out.push(mx, my, w - mx, h - my);
+  return out;
 }
 
 const BRAILLE_DOTS: readonly (readonly [number, number])[] = [
   [0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [0, 3], [1, 3],
 ];
 
-function drawBraille(ctx: GlyphContext, bits: number, x: number, y: number, w: number, h: number): void {
-  if (bits === 0) return;
+function brailleRects(bits: number, w: number, h: number): Rects {
   const dot = Math.max(1, Math.min(Math.round(w / 5), Math.round(h / 8)));
-  ctx.beginPath();
+  const out: Rects = [];
   BRAILLE_DOTS.forEach(([col, row], bit) => {
     if (!(bits & (1 << bit))) return;
-    const dx = Math.round(((col * 2 + 1) * w) / 4 - dot / 2);
-    const dy = Math.round(((row * 2 + 1) * h) / 8 - dot / 2);
-    ctx.rect(x + dx, y + dy, dot, dot);
+    out.push(Math.round(((col * 2 + 1) * w) / 4 - dot / 2), Math.round(((row * 2 + 1) * h) / 8 - dot / 2), dot, dot);
   });
-  ctx.fill();
+  return out;
 }
 
 function drawPowerline(ctx: GlyphContext, cp: number, x: number, y: number, w: number, h: number): void {

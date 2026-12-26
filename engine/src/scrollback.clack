@@ -1,7 +1,7 @@
 // History as a ring of packed rows. When it is full, a new row reuses the memory of the oldest.
 
 use crate::cell:: {
-    pack_row, Cell, Graphemes
+    Graphemes, Packer, Row
 };
 
 pub struct Scrollback {
@@ -9,13 +9,13 @@ pub struct Scrollback {
     /// Index of the oldest row once the ring is full.
     head: usize,
     limit: usize,
-    scratch: Vec<u8>,
+    packer: Packer,
 }
 
 impl Scrollback {
     pub fn new(limit: usize) -> Scrollback {
         Scrollback {
-            rows: Vec::new(), head: 0, limit: limit, scratch: Vec::new()
+            rows: Vec::new(), head: 0, limit: limit, packer: Packer::new()
         }
     }
 
@@ -66,17 +66,19 @@ impl Scrollback {
     }
 
     /// True if the oldest row had to go.
-    pub fn push(&mut self, cells: &[Cell], wrapped: bool, graphemes: &Graphemes) -> bool {
+    pub fn push(&mut self, row: &Row, graphemes: &Graphemes) -> bool {
         if self.limit == 0 {
             return true;
         }
+        self.packer.pack(row, graphemes);
         if self.rows.len() < self.limit {
-            pack_row(cells, wrapped, graphemes, &mut self.scratch);
-            self.rows.push(self.scratch.clone());
+            self.rows.push(self.packer.bytes().to_vec());
             return false;
         }
         let at = self.advance();
-        pack_row(cells, wrapped, graphemes, &mut self.rows[at]);
+        let slot = &mut self.rows[at];
+        slot.clear();
+        slot.extend_from_slice(self.packer.bytes());
         true
     }
 

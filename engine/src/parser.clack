@@ -1,5 +1,88 @@
 // Bytes to actions: an incremental UTF-8 decoder in front of the DEC/xterm state machine. It knows nothing of the screen.
 
+/// The eight bytes of a list from a place on, the first one lowest.
+macro_rules!eight {
+    ($b: expr, $at: expr) => {
+        {
+            let p = &$b[$at..$at + 8];
+            p[0] as u64 | (p[1] as u64) << 8 | (p[2] as u64) << 16 | (p[3] as u64) << 24 | (p[4] as u64) << 32 | (p[5] as u64) << 40
+            | (p[6] as u64) << 48 | (p[7] as u64) << 56
+        }
+    };
+}
+
+const DIGITS: u64 = 0x3030_3030_3030_3030;
+
+/// The high bit of each of eight bytes that is no digit.
+fn others_of(word: u64) -> u64 {
+    (word | ((word ^ DIGITS) & 0x7f7f_7f7f_7f7f_7f7f) + 0x7676_7676_7676_7676) & 0x8080_8080_8080_8080u64
+}
+
+/// The number whose three digits are the highest bytes.
+fn three(digits: u64) -> u32 {
+    (((digits >> 40) & 0xff) * 100 + ((digits >> 48) & 0xff) * 10 + (digits >> 56)) as u32
+}
+
+/// Two numbers of up to three digits each, with a semicolon between them, as in `12;34H`. Gives them, the byte behind the
+/// second one, and the length with that byte: 0 if it is something else.
+pub fn read_pair(word: u64) -> (u32, u32, u8, usize) {
+    let digits = word ^ DIGITS;
+    let others = others_of(word);
+    let more = others & others.wrapping_sub(1);
+    if more == 0 {
+        return (0, 0, 0, 0);
+    }
+    let one = others.trailing_zeros() & 56;
+    let two = more.trailing_zeros() & 56;
+    let size = two - one - 8;
+    if one == 0 || one > 24 || size == 0 || size > 24 || (word >> one) as u8 != b';' {
+        return (0, 0, 0, 0);
+    }
+    (three(digits << (64 - one)), three(digits >> one >> 8 << (64 - size)), (word >> two) as u8, (two / 8) as usize + 1)
+}
+
+/// One number of up to three digits and an `m`. Gives the number and the length: 0 if it is something else.
+pub fn read_last(word: u64) -> (u32, usize) {
+    let others = others_of(word);
+    let bit = others.trailing_zeros() & 56;
+    if others == 0 || bit == 0 || bit > 24 || (word >> bit) as u8 != b'm' {
+        return (0, 0);
+    }
+    (three((word ^ DIGITS) << (64 - bit)), (bit / 8) as usize + 1)
+}
+
+/// The end of the printable ASCII that goes on at `from`.
+pub fn ascii_end(b: &[u8], from: usize) -> usize {
+    let n = b.len();
+    let mut j = from;
+    while n - j >= 16 {
+        let part = &b[j..j + 16];
+        let mut most: u8 = 0;
+        for k in 0..16 {
+            most = std::cmp::max(most, part[k].wrapping_sub(0x20));
+        }
+        if most >= 0x5f {
+            let others = no_print(eight!(part, 0));
+            return j + if others != 0 {
+                (others.trailing_zeros() / 8) as usize
+            } else {
+                8 + (no_print(eight!(part, 8)).trailing_zeros() / 8) as usize
+            };
+        }
+        j += 16;
+    }
+    while j < n && b[j] >= 0x20 && b[j] < 0x7f {
+        j += 1;
+    }
+    j
+}
+
+/// The high bit of each of eight bytes that is below 0x20, 0x7f or not ASCII.
+fn no_print(word: u64) -> u64 {
+    let low = word & 0x7f7f_7f7f_7f7f_7f7f;
+    (!(low + 0x6060_6060_6060_6060) | (low + 0x0101_0101_0101_0101) | word) & 0x8080_8080_8080_8080u64
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
     Ground,
@@ -118,6 +201,92 @@ impl Parser {
                 v
             };
         }
+    }
+
+    /// Reads a CSI sequence in one go. `at` is the place behind `ESC [`. Gives the place behind the sequence, or 0 if it
+    /// is not whole or anything but numbers: then it has to go through `step`.
+    pub fn read_csi(&mut self, bytes: &[u8], at: usize) -> usize {
+        self.clear();
+        let n = bytes.len();
+        let mut i = at;
+        if i < n && bytes[i] >= 0x3c && bytes[i] <= 0x3f {
+            self.prefix = bytes[i];
+            i += 1;
+        }
+        if i < n && bytes[i] >= 0x40 && bytes[i] < 0x7f {
+            return i + 1;
+        }
+        let mut count: usize = 0;
+        while i < n {
+            // Eight bytes at once, without a branch for each digit: those could not be predicted.
+            if n - i >= 8 {
+                let word = eight!(bytes, i);
+                let mut digits = word ^ DIGITS;
+                let mut others = others_of(word);
+                let mut from: u32 = 0;
+                while others != 0 {
+                    let bit = others.trailing_zeros() & 56;
+                    if bit > from + 24 {
+                        break;
+                    }
+                    if count >= MAX_PARAMS {
+                        return 0;
+                    }
+                    self.params[count] = three(digits << 8 << (56 - bit));
+                    count += 1;
+                    let b = (word >> bit) as u8;
+                    if b != b';' {
+                        if b >= 0x40 && b < 0x7f {
+                            self.count = count;
+                            return i + (bit / 8) as usize + 1;
+                        }
+                        if b != b':' || count >= MAX_PARAMS {
+                            return 0;
+                        }
+                        self.colons |= 1u32 << (count as u32);
+                    }
+                    from = bit + 8;
+                    digits &= 0xffff_ffff_ffff_ff00u64 << bit;
+                    others &= others - 1;
+                }
+                if from > 0 {
+                    i += (from / 8) as usize;
+                    continue;
+                }
+            }
+            // More digits, or the end of the input is near.
+            let mut v: u32 = 0;
+            let mut b: u8 = 0;
+            while i < n {
+                b = bytes[i];
+                i += 1;
+                let d = b.wrapping_sub(b'0') as u32;
+                if d > 9 {
+                    break;
+                }
+                v = std::cmp::min(v * 10 + d, 65535);
+                b = 0;
+            }
+            if count >= MAX_PARAMS {
+                return 0;
+            }
+            self.params[count] = v;
+            count += 1;
+            if b >= 0x40 && b < 0x7f {
+                self.count = count;
+                return i;
+            }
+            if b == b':' && count < MAX_PARAMS {
+                self.colons |= 1u32 << (count as u32);
+            } else if b != b';' {
+                return 0;
+            }
+        }
+        0
+    }
+
+    pub fn has_subs(&self) -> bool {
+        self.colons != 0
     }
 
     // Parameters after the last place are counted by nobody: `count` stops at one more than there is room for.

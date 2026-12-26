@@ -150,42 +150,558 @@ impl Cell {
         }
     }
 
+    /// Even a space in this style can be seen.
+    fn shows_blank(&self) -> bool {
+        self.bg != 0 || self.attrs & (SHOWS_ON_SPACE | WIDE | SPACER) != 0
+    }
+
     /// Nothing would be drawn for it.
     pub fn is_blank(&self) -> bool {
-        self.ch == 32 && self.bg == 0 && self.attrs & (SHOWS_ON_SPACE | WIDE | SPACER) == 0
+        self.ch == 32 && !self.shows_blank()
     }
 }
 
+/// Part of a row in one style and one kind of text: it goes up to the next one.
+#[derive(Clone, Copy)]
+struct Part {
+    from: usize,
+    /// Where its text starts.
+    at: usize,
+    /// As in a packed row: 0 for ASCII, or `SHORTS` with or without `WIDES`.
+    kind: u8,
+    /// An empty cell in the style.
+    pen: Cell,
+}
+
+/// Two parts that follow each other are one run in a frame.
+fn mates(a: &Part, b: &Part) -> bool {
+    (a.kind | b.kind) & WIDES == 0 && same_style(&a.pen, &b.pen)
+}
+
+/// A row has one of two forms. Most output is only ever added at the end of a row: such a row is a text and its parts,
+/// and its cells stay empty. Anything else needs cells: `open` writes them.
 pub struct Row {
-    pub cells: Vec<Cell>,
+    cells: Vec<Cell>,
     /// Goes on from the row before it.
     pub wrapped: bool,
+    /// From this column on every cell is `BLANK`. There may be more of them before it.
+    len: usize,
+    /// The first form.
+    flow: bool,
+    /// Text up to `end`, in the first form. There is room for 2 bytes in each column, and some more.
+    text: Vec<u8>,
+    end: usize,
+    parts: Vec<Part>,
+    /// The second form has nothing but ASCII.
+    ascii: bool,
+    /// One bit for each column in the second form. Between two that are set all cells have one style and one width, and
+    /// none is a cluster unless it is alone there. More bits than needed do no harm.
+    cuts: Vec<u64>,
 }
+
+/// `copy` may write this many bytes too many.
+const SLACK: usize = 32;
 
 impl Row {
     pub fn new(cols: usize) -> Row {
         Row {
-            cells: vec![BLANK; cols], wrapped: false
+            cells: vec![BLANK; cols], wrapped: false, len: 0, flow: true, text: vec![32; 2 * cols + SLACK], end: 0, parts: Vec::new(),
+            ascii: true, cuts: vec![0; cols / 64 + 1]
+        }
+    }
+
+    pub fn of(cells: Vec<Cell>, wrapped: bool) -> Row {
+        let mut row = Row {
+            cells: cells, wrapped: wrapped, len: 0, flow: false, text: Vec::new(), end: 0, parts: Vec::new(), ascii: false,
+            cuts: Vec::new()
+        };
+        row.touched();
+        row
+    }
+
+    /// Nothing is known about the cells any more.
+    fn touched(&mut self) {
+        self.len = self.cells.len();
+        self.flow = false;
+        self.ascii = false;
+        self.text.resize(2 * self.len + SLACK, 32);
+        self.cuts.clear();
+        self.cuts.resize(self.len / 64 + 1, u64::MAX);
+    }
+
+    /// The cells, for changes of any kind.
+    pub fn open_cells(&mut self) -> &mut Vec<Cell> {
+        self.open();
+        self.touched();
+        &mut self.cells
+    }
+
+    pub fn resize(&mut self, cols: usize) {
+        self.open_cells().resize(cols, BLANK);
+        self.touched();
+    }
+
+    /// Goes over to the second form.
+    pub fn open(&mut self) {
+        if !self.flow {
+            return;
+        }
+        self.flow = false;
+        self.ascii = true;
+        let mut end = self.len;
+        while let Some(part) = self.parts.pop() {
+            let cells = &mut self.cells[part.from..end];
+            let columns = end - part.from;
+            if part.pen != BLANK {
+                cells.fill(part.pen);
+            }
+            if part.kind == 0 {
+                let text = &self.text[part.at..part.at + columns];
+                for k in 0..columns {
+                    cells[k].ch = text[k] as u32;
+                }
+            } else {
+                self.ascii = false;
+                let width = if part.kind & WIDES != 0 {
+                    2
+                } else {
+                    1
+                };
+                for k in 0..columns / width {
+                    let cell = &mut cells[k * width];
+                    cell.ch = get_u16(&self.text, part.at + 2 * k) as u32;
+                    if width == 2 {
+                        cell.attrs |= WIDE;
+                        cells[k * width + 1].attrs |= SPACER;
+                    }
+                }
+            }
+            self.cut(part.from);
+            end = part.from;
         }
     }
 
     pub fn clear(&mut self, with: Cell) {
-        self.cells.fill(with);
+        if !self.flow {
+            self.cells[..self.len].fill(BLANK);
+            self.cuts[..(self.len + 63) / 64].fill(0);
+            self.flow = true;
+        }
         self.wrapped = false;
+        self.parts.clear();
+        self.len = 0;
+        self.end = 0;
+        if with != BLANK {
+            let cols = self.cells.len();
+            self.begin(0, 0, Cell {
+                ch: 32,..with
+            });
+            self.text[..cols].fill(with.ch as u8);
+            self.finish(cols, cols);
+        }
+    }
+
+    /// More text can be added at `col` in the first form.
+    pub fn flows(&self, col: usize) -> bool {
+        self.flow && col >= self.len
+    }
+
+    /// Text of this kind and style comes at `col`. Gives the place for it: `finish` has to follow.
+    pub fn begin(&mut self, col: usize, kind: u8, pen: Cell) -> &mut [u8] {
+        if col > self.len {
+            let gap = col - self.len;
+            self.style(self.len, 0, BLANK);
+            self.text[self.end..self.end + gap].fill(32);
+            self.end += gap;
+        }
+        self.style(col, kind, pen);
+        &mut self.text[self.end..]
+    }
+
+    /// The row goes up to column `col` now, with `more` bytes of text.
+    pub fn finish(&mut self, col: usize, more: usize) {
+        self.len = col;
+        self.end += more;
+    }
+
+    fn style(&mut self, from: usize, kind: u8, pen: Cell) {
+        let known = self.parts.len();
+        if known > 0 {
+            let last = &self.parts[known - 1];
+            if last.pen == pen && last.kind == kind {
+                return;
+            }
+        }
+        self.parts.push(Part {
+            from: from, at: self.end, kind: kind, pen: pen
+        });
+    }
+
+    fn part_of(&self, col: usize) -> &Part {
+        let mut n = self.parts.len() - 1;
+        while self.parts[n].from > col {
+            n -= 1;
+        }
+        & self.parts[n]
+    }
+
+    pub fn cell(&self, col: usize) -> Cell {
+        if !self.flow {
+            return self.cells[col];
+        }
+        if col >= self.len {
+            return BLANK;
+        }
+        let part = self.part_of(col);
+        let k = col - part.from;
+        let mut cell = part.pen;
+        if part.kind == 0 {
+            cell.ch = self.text[part.at + k] as u32;
+        } else if part.kind & WIDES == 0 {
+            cell.ch = get_u16(&self.text, part.at + 2 * k) as u32;
+        } else if k % 2 == 0 {
+            cell.ch = get_u16(&self.text, part.at + k) as u32;
+            cell.attrs |= WIDE;
+        } else {
+            cell.attrs |= SPACER;
+        }
+        cell
+    }
+
+    pub fn width(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// The cells of an opened row.
+    pub fn cells(&self) -> &[Cell] {
+        assert!(!self.flow);
+        &self.cells
+    }
+
+    /// Clears the entry of each link and each long character in the row.
+    pub fn mark(&self, links: &mut Vec<bool>, texts: &mut Vec<bool>) {
+        for part in &self.parts {
+            links[part.pen.link as usize] = false;
+        }
+        if self.flow {
+            return;
+        }
+        for cell in &self.cells {
+            links[cell.link as usize] = false;
+            if cell.is_cluster() {
+                texts[cell.cluster()] = false;
+            }
+        }
+    }
+
+    pub fn is_empty_from(&self, col: usize) -> bool {
+        col >= self.len
     }
 
     /// Columns up to the last one that shows something.
     pub fn used(&self) -> usize {
-        used(&self.cells)
+        let mut n = self.len;
+        while n > 0 && self.cell(n - 1).is_blank() {
+            n -= 1;
+        }
+        n
+    }
+
+    fn cut(&mut self, col: usize) {
+        self.cuts[col / 64] |= 1u64 << (col % 64) as u32;
+    }
+
+    /// Takes the cuts from `from` up to `to` away.
+    fn join(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let (a, b) = (from / 64, (to - 1) / 64);
+        let head = u64::MAX << (from % 64) as u32;
+        let tail = u64::MAX >> (63 - (to - 1) % 64) as u32;
+        if a == b {
+            self.cuts[a] &= !(head & tail);
+            return;
+        }
+        self.cuts[a] &= !head;
+        self.cuts[a + 1..b].fill(0);
+        self.cuts[b] &= !tail;
+    }
+
+    /// The first cut behind `col`, or `end`.
+    fn next_cut(&self, col: usize, end: usize) -> usize {
+        let from = col + 1;
+        if from >= end {
+            return end;
+        }
+        let mut w = from / 64;
+        let mut bits = self.cuts[w] & (u64::MAX << (from % 64) as u32);
+        while bits == 0 {
+            w += 1;
+            if w * 64 >= end {
+                return end;
+            }
+            bits = self.cuts[w];
+        }
+        std::cmp::min(w * 64 + bits.trailing_zeros() as usize, end)
+    }
+
+    /// Columns `from` up to `to` have cells of one style and width now, or are about to get them.
+    pub fn wrote(&mut self, from: usize, to: usize) {
+        if from >= self.len {
+            if from > self.len {
+                self.cut(self.len);
+            }
+            self.len = to;
+        } else {
+            self.join(from + 1, to);
+            if to < self.len {
+                self.cut(to);
+            } else {
+                self.len = to;
+            }
+        }
+        self.cut(from);
+    }
+
+    /// If a wide character lies across the left edge of column `c`, both halves of it go.
+    pub fn split_wide(&mut self, c: usize) {
+        if c == 0 || c >= self.len || (!self.flow && self.ascii) || !self.cell(c).is_spacer() {
+            return;
+        }
+        self.open();
+        let empty = Cell::erased(self.cells[c].bg);
+        self.cells[c - 1] = empty;
+        self.cells[c] = empty;
+        self.wrote(c - 1, c + 1);
+    }
+
+    /// Clears columns `from` up to `to`. No wide character may be cut.
+    pub fn erase(&mut self, from: usize, to: usize, with: Cell) {
+        if with == BLANK && to >= self.len {
+            if from >= self.len {
+                return;
+            }
+            if self.flow {
+                let part = *self.part_of(from);
+                let k = from - part.from;
+                self.end = part.at + if part.kind & (SHORTS | WIDES) == SHORTS {
+                    2 * k
+                } else {
+                    k
+                };
+                while self.parts.len() > 0 && self.parts[self.parts.len() - 1].from >= from {
+                    self.parts.pop();
+                }
+            } else {
+                self.cells[from..self.len].fill(BLANK);
+                self.join(from, self.cells.len());
+            }
+            self.len = from;
+        } else if from < to {
+            self.open();
+            self.wrote(from, to);
+            self.cells[from..to].fill(with);
+        }
+    }
+
+    /// Writes the ASCII text from `at` up to `end` in `bytes`. No wide character may be cut.
+    pub fn put_ascii(&mut self, col: usize, bytes: &[u8], at: usize, end: usize, pen: Cell) {
+        let n = end - at;
+        if self.flow {
+            if col >= self.len {
+                if n <= 4 && col == self.len && col > 0 {
+                    // A few letters between other characters do not make a part.
+                    let last = &self.parts[self.parts.len() - 1];
+                    if last.kind == SHORTS && last.pen == pen {
+                        let to = self.end;
+                        for k in 0..n {
+                            self.text[to + 2 * k] = bytes[at + k];
+                            self.text[to + 2 * k + 1] = 0;
+                        }
+                        self.finish(col + n, 2 * n);
+                        return;
+                    }
+                }
+                copy(self.begin(col, 0, pen), bytes, at, n);
+                self.finish(col + n, n);
+                return;
+            }
+            let last = self.parts[self.parts.len() - 1];
+            if col >= last.from && last.kind == 0 && last.pen == pen {
+                let to = last.at + col - last.from;
+                for k in 0..n {
+                    self.text[to + k] = bytes[at + k];
+                }
+                if col + n > self.len {
+                    self.len = col + n;
+                    self.end = to + n;
+                }
+                return;
+            }
+            self.open();
+        }
+        let fresh = col >= self.len;
+        self.wrote(col, col + n);
+        if n == 1 {
+            self.cells[col] = Cell {
+                ch: bytes[at] as u32,..pen
+            };
+            return;
+        }
+        let text = &bytes[at..end];
+        let cells = &mut self.cells[col..col + n];
+        if !fresh || pen != BLANK {
+            cells.fill(pen);
+        }
+        for k in 0..n {
+            cells[k].ch = text[k] as u32;
+        }
+    }
+
+    /// Writes one character of any kind. No other wide character may be cut.
+    pub fn put(&mut self, col: usize, cell: Cell, width: usize) {
+        self.open();
+        self.wrote(col, col + width);
+        self.set(col, cell, width);
+    }
+
+    /// The same for one of many characters: `open` has to come before them, and `wrote` for all of them behind.
+    pub fn set(&mut self, col: usize, cell: Cell, width: usize) {
+        self.ascii = false;
+        if width == 2 {
+            self.cells[col] = cell.as_wide();
+            self.cells[col + 1] = cell.as_spacer();
+        } else {
+            self.cells[col] = cell;
+        }
+    }
+
+    /// Adds one more code point to the character at `col`.
+    pub fn extend(&mut self, col: usize, cp: u32, graphemes: &mut Graphemes) {
+        self.open();
+        let width = self.cells[col].width();
+        self.cells[col].ch = graphemes.extend(self.cells[col].ch, cp);
+        self.ascii = false;
+        self.wrote(col, col + width);
     }
 }
 
-pub fn used(cells: &[Cell]) -> usize {
-    let mut n = cells.len();
-    while n > 0 && cells[n - 1].is_blank() {
-        n -= 1;
+/// Copies eight bytes as one word.
+macro_rules!copy_word {
+    ($to: expr, $from: expr, $k: expr) => {
+        {
+            let a = &$from[$k..$k + 8];
+            let word = a[0] as u64 | (a[1] as u64) << 8 | (a[2] as u64) << 16 | (a[3] as u64) << 24 | (a[4] as u64) << 32
+            | (a[5] as u64) << 40 | (a[6] as u64) << 48 | (a[7] as u64) << 56;
+            let b = &mut $to[$k..$k + 8];
+            b[0] = word as u8;
+            b[1] = (word >> 8) as u8;
+            b[2] = (word >> 16) as u8;
+            b[3] = (word >> 24) as u8;
+            b[4] = (word >> 32) as u8;
+            b[5] = (word >> 40) as u8;
+            b[6] = (word >> 48) as u8;
+            b[7] = (word >> 56) as u8;
+        }
+    };
+}
+
+/// Copies `n` bytes from `at` on. Where both lists have room it copies whole blocks, and so up to `SLACK - 1` bytes more:
+/// most texts are of one block, and no branch depends on their length.
+fn copy(to: &mut [u8], from: &[u8], at: usize, n: usize) {
+    let mut k: usize = 0;
+    if to.len() >= n + SLACK && from.len() - at >= n + SLACK {
+        while k < n {
+            let a = &from[at + k..at + k + SLACK];
+            let b = &mut to[k..k + SLACK];
+            copy_word!(b, a, 0);
+            copy_word!(b, a, 8);
+            copy_word!(b, a, 16);
+            copy_word!(b, a, 24);
+            k += SLACK;
+        }
+        return;
     }
-    n
+    while k < n {
+        to[k] = from[at + k];
+        k += 1;
+    }
+}
+
+fn same_style(a: &Cell, b: &Cell) -> bool {
+    a.fg == b.fg && a.bg == b.bg && a.attrs == b.attrs && a.link == b.link
+}
+
+/// The rows of a screen as a ring: scrolling all of it moves nothing.
+pub struct Screen {
+    rows: Vec<Row>,
+    first: usize,
+}
+
+impl Screen {
+    pub fn new(rows: usize, cols: usize) -> Screen {
+        let mut v: Vec<Row> = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            v.push(Row::new(cols));
+        }
+        Screen::of(v)
+    }
+
+    pub fn of(rows: Vec<Row>) -> Screen {
+        Screen {
+            rows: rows, first: 0
+        }
+    }
+
+    fn place(&self, r: usize) -> usize {
+        let at = self.first + r;
+        if at >= self.rows.len() {
+            at - self.rows.len()
+        } else {
+            at
+        }
+    }
+
+    pub fn at(&self, r: usize) -> &Row {
+        &self.rows[self.place(r)]
+    }
+
+    pub fn at_mut(&mut self, r: usize) -> &mut Row {
+        let at = self.place(r);
+        &mut self.rows[at]
+    }
+
+    /// The rows as a list, from the top.
+    pub fn list(&mut self) -> &mut Vec<Row> {
+        if self.first > 0 {
+            self.rows.rotate_left(self.first);
+            self.first = 0;
+        }
+        & mut self.rows
+    }
+
+    /// Row `top` goes to `bottom`, and those between move up.
+    pub fn up(&mut self, top: usize, bottom: usize) {
+        if top == 0 && bottom + 1 == self.rows.len() {
+            self.first = if self.first + 1 >= self.rows.len() {
+                0
+            } else {
+                self.first + 1
+            };
+            return;
+        }
+        let rows = self.list();
+        let row = rows.remove(top);
+        rows.insert(bottom, row);
+    }
+
+    /// Row `bottom` goes to `top`, and those between move down.
+    pub fn down(&mut self, top: usize, bottom: usize) {
+        let rows = self.list();
+        let row = rows.remove(bottom);
+        rows.insert(top, row);
+    }
 }
 
 /// Characters of more than one code point, each kept once.
@@ -283,11 +799,6 @@ pub fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.push((v >> 24) as u8);
 }
 
-fn set_u16(out: &mut Vec<u8>, at: usize, v: usize) {
-    out[at] = (v & 0xff) as u8;
-    out[at + 1] = ((v >> 8) & 0xff) as u8;
-}
-
 pub fn get_u16(b: &[u8], at: usize) -> usize {
     b[at] as usize | ((b[at + 1] as usize) << 8)
 }
@@ -296,21 +807,27 @@ pub fn get_u32(b: &[u8], at: usize) -> u32 {
     b[at] as u32 | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24)
 }
 
-pub fn push_utf8(out: &mut Vec<u8>, cp: u32) {
+/// Writes a character at `at` and gives the place behind it. There must be room for 4 bytes.
+fn put_utf8(out: &mut [u8], at: usize, cp: u32) -> usize {
+    let b = &mut out[at..at + 4];
     if cp < 0x80 {
-        out.push(cp as u8);
+        b[0] = cp as u8;
+        at + 1
     } else if cp < 0x800 {
-        out.push((0xc0 | (cp >> 6)) as u8);
-        out.push((0x80 | (cp & 0x3f)) as u8);
+        b[0] = (0xc0 | (cp >> 6)) as u8;
+        b[1] = (0x80 | (cp & 0x3f)) as u8;
+        at + 2
     } else if cp < 0x10000 {
-        out.push((0xe0 | (cp >> 12)) as u8);
-        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
-        out.push((0x80 | (cp & 0x3f)) as u8);
+        b[0] = (0xe0 | (cp >> 12)) as u8;
+        b[1] = (0x80 | ((cp >> 6) & 0x3f)) as u8;
+        b[2] = (0x80 | (cp & 0x3f)) as u8;
+        at + 3
     } else {
-        out.push((0xf0 | ((cp >> 18) & 7)) as u8);
-        out.push((0x80 | ((cp >> 12) & 0x3f)) as u8);
-        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
-        out.push((0x80 | (cp & 0x3f)) as u8);
+        b[0] = (0xf0 | ((cp >> 18) & 7)) as u8;
+        b[1] = (0x80 | ((cp >> 12) & 0x3f)) as u8;
+        b[2] = (0x80 | ((cp >> 6) & 0x3f)) as u8;
+        b[3] = (0x80 | (cp & 0x3f)) as u8;
+        at + 4
     }
 }
 
@@ -331,77 +848,419 @@ pub fn utf8_at(b: &[u8], at: usize) -> (u32, usize) {
 pub const RUN_HEAD: usize = 16;
 pub const PACKED_HEAD: usize = 3;
 const TRAILER: usize = 3;
+/// Of a row in a frame: index u16, flags u8, run count u16.
+pub const ROW_HEAD: usize = 5;
 
-// A packed row: flags u8 (bit 0 wrapped), run count u16, then the runs of the CTRM protocol, each followed by the u16
-// number of its link and a byte that is 1 if the run is one character of its own (wide, or of several code points). Columns that no run covers are blank.
-pub fn pack_row(cells: &[Cell], wrapped: bool, graphemes: &Graphemes, out: &mut Vec<u8>) {
-    out.clear();
-    out.push(if wrapped {
-        1
+// A packed row of the scrollback: flags u8 (bit 0 wrapped), run count u16, then the runs of the CTRM protocol, each
+// followed by the u16 number of its link and a byte for its kind. Columns that no run covers are blank.
+
+/// Kinds are bits. The run is one character: it is wide or has several code points.
+pub const ALONE: u8 = 1;
+/// Every character takes two columns. A frame has a run for each of them.
+pub const WIDES: u8 = 2;
+/// The text is not UTF-8 but u16 code points.
+pub const SHORTS: u8 = 4;
+
+/// The character at `at` in the text of a run of this kind, and its length.
+pub fn char_at(row: &[u8], at: usize, kind: u8) -> (u32, usize) {
+    if kind & SHORTS != 0 {
+        (get_u16(row, at) as u32, 2)
     } else {
-        0
-    });
-    push_u16(out, 0);
-    let end = used(cells);
-    let mut runs: usize = 0;
-    let mut c: usize = 0;
-    while c < end {
-        let first = cells[c];
-        if first.is_blank() {
-            c += 1;
-            continue;
-        }
-        let head = out.len();
-        push_u16(out, c);
-        push_u16(out, 0);
-        push_u32(out, first.fg);
-        push_u32(out, first.bg);
-        push_u16(out, (first.attrs & WIRE) as usize);
-        push_u16(out, 0);
-        let start = c;
-        let mut columns: usize = 1;
-        let alone = first.is_wide() || first.is_cluster();
-        if alone {
-            if first.is_cluster() {
-                out.extend_from_slice(graphemes.text(first.ch).as_bytes());
-            } else {
-                push_utf8(out, first.ch);
-            }
-            columns = first.width();
-            c += columns;
-        } else {
-            // Up to here the run shows something: blanks behind it are left out.
-            let mut shown = out.len();
-            while c < end {
-                let cell = cells[c];
-                if cell.fg != first.fg || cell.bg != first.bg || cell.attrs != first.attrs || cell.link != first.link || cell.is_cluster() {
-                    break;
-                }
-                if cell.ch < 0x80 {
-                    out.push(cell.ch as u8);
-                } else {
-                    push_utf8(out, cell.ch);
-                }
-                c += 1;
-                if !cell.is_blank() {
-                    shown = out.len();
-                    columns = c - start;
-                }
-            }
-            out.truncate(shown);
-        }
-        set_u16(out, head + 2, columns);
-        let text_len = out.len() - head - RUN_HEAD;
-        set_u16(out, head + 14, text_len);
-        push_u16(out, first.link as usize);
-        out.push(if alone {
-            1
-        } else {
-            0
-        });
-        runs += 1;
+        utf8_at(row, at)
     }
-    set_u16(out, 1, runs);
+}
+
+/// Writes rows in their packed form, or as rows of a CTRM frame.
+pub struct Packer {
+    buf: Vec<u8>,
+    /// The row is in `buf` up to here.
+    len: usize,
+    /// Where the part for the frame ends. The links behind it only serve to tell rows apart.
+    pub wire: usize,
+    links: Vec<u8>,
+    /// Runs of a frame so far, and where the last one starts.
+    count: usize,
+    last: usize,
+}
+
+impl Packer {
+    pub fn new() -> Packer {
+        Packer {
+            buf: vec![0; 256], len: 0, wire: 0, links: Vec::new(), count: 0, last: 0
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    fn room(&mut self, more: usize) {
+        if self.buf.len() < self.len + more {
+            self.buf.resize(2 * (self.len + more), 0);
+        }
+    }
+
+    /// The head of a run whose text is already there, up to `end`.
+    fn head(&mut self, col: usize, columns: usize, cell: &Cell, end: usize) {
+        let at = self.len;
+        let h = &mut self.buf[at..at + RUN_HEAD];
+        let attrs = cell.attrs & WIRE;
+        let text = end - at - RUN_HEAD;
+        h[0] = col as u8;
+        h[1] = (col >> 8) as u8;
+        h[2] = columns as u8;
+        h[3] = (columns >> 8) as u8;
+        h[4] = cell.fg as u8;
+        h[5] = (cell.fg >> 8) as u8;
+        h[6] = (cell.fg >> 16) as u8;
+        h[7] = (cell.fg >> 24) as u8;
+        h[8] = cell.bg as u8;
+        h[9] = (cell.bg >> 8) as u8;
+        h[10] = (cell.bg >> 16) as u8;
+        h[11] = (cell.bg >> 24) as u8;
+        h[12] = attrs as u8;
+        h[13] = (attrs >> 8) as u8;
+        h[14] = text as u8;
+        h[15] = (text >> 8) as u8;
+        self.len = end;
+    }
+
+    fn end_run(&mut self, runs: usize, link: u16, kind: u8, framed: bool) {
+        if framed {
+            if link != 0 {
+                push_u16(&mut self.links, runs);
+                push_u16(&mut self.links, link as usize);
+            }
+            return;
+        }
+        let at = self.len;
+        let t = &mut self.buf[at..at + TRAILER];
+        t[0] = link as u8;
+        t[1] = (link >> 8) as u8;
+        t[2] = kind;
+        self.len = at + TRAILER;
+    }
+
+    /// For the scrollback.
+    pub fn pack(&mut self, row: &Row, graphemes: &Graphemes) {
+        self.len = PACKED_HEAD;
+        let runs = self.runs(row, graphemes, false);
+        self.buf[0] = row.wrapped as u8;
+        self.buf[1] = runs as u8;
+        self.buf[2] = (runs >> 8) as u8;
+        self.wire = self.len;
+    }
+
+    /// For a frame, as row `index` of it.
+    pub fn frame_row(&mut self, index: usize, row: &Row, graphemes: &Graphemes) {
+        self.links.clear();
+        self.len = ROW_HEAD;
+        let runs = self.runs(row, graphemes, true);
+        self.finish(index, row.wrapped, runs);
+    }
+
+    fn finish(&mut self, index: usize, wrapped: bool, runs: usize) {
+        self.buf[0] = index as u8;
+        self.buf[1] = (index >> 8) as u8;
+        self.buf[2] = wrapped as u8 | ((runs == 0) as u8) << 1;
+        self.buf[3] = runs as u8;
+        self.buf[4] = (runs >> 8) as u8;
+        self.wire = self.len;
+        let more = self.links.len();
+        if more > 0 {
+            self.room(more);
+            copy(&mut self.buf[self.len..self.len + more], &self.links, 0, more);
+            self.len += more;
+        }
+    }
+
+    /// A run of a packed row or of a row in its first form, for a frame. If it `goes_on` it belongs to the one before it.
+    fn frame_run(&mut self, col: usize, columns: usize, pen: &Cell, kind: u8, text: &[u8], goes_on: bool) {
+        let n = text.len();
+        if kind & WIDES != 0 {
+            let mut i: usize = 0;
+            let mut col = col;
+            while i < n {
+                let (cp, size) = char_at(text, i, kind);
+                self.room(RUN_HEAD + 4);
+                let to = put_utf8(&mut self.buf, self.len + RUN_HEAD, cp);
+                self.head(col, 2, pen, to);
+                self.end_run(self.count, pen.link, ALONE, true);
+                self.count += 1;
+                col += 2;
+                i += size;
+            }
+            return;
+        }
+        self.room(RUN_HEAD + 2 * n + 4 + SLACK);
+        let start = self.len;
+        let mut to = if goes_on {
+            start
+        } else {
+            start + RUN_HEAD
+        };
+        if kind & SHORTS != 0 {
+            let mut i: usize = 0;
+            while i < n {
+                to = put_utf8(&mut self.buf, to, get_u16(text, i) as u32);
+                i += 2;
+            }
+        } else {
+            copy(&mut self.buf[to..], text, 0, n);
+            to += n;
+        }
+        if goes_on {
+            let size = to - self.last - RUN_HEAD;
+            let h = &mut self.buf[self.last..self.last + RUN_HEAD];
+            let all = h[2] as usize + ((h[3] as usize) << 8) + columns;
+            h[2] = all as u8;
+            h[3] = (all >> 8) as u8;
+            h[14] = size as u8;
+            h[15] = (size >> 8) as u8;
+            self.len = to;
+        } else {
+            self.last = start;
+            self.head(col, columns, pen, to);
+            self.end_run(self.count, pen.link, 0, true);
+            self.count += 1;
+        }
+    }
+
+    /// A packed row, for a frame.
+    pub fn frame_packed(&mut self, index: usize, row: &[u8]) {
+        self.links.clear();
+        self.len = ROW_HEAD;
+        self.count = 0;
+        let mut at = PACKED_HEAD;
+        let mut before = BLANK;
+        let mut before_end: usize = 0;
+        while at < row.len() {
+            let from = at + RUN_HEAD;
+            let end = from + get_u16(row, at + 14);
+            let kind = row[end + 2];
+            let pen = Cell {
+                ch: 32, fg: get_u32(row, at + 4), bg: get_u32(row, at + 8), attrs: get_u16(row, at + 12) as u16, link: run_link(row, at)
+            };
+            let col = get_u16(row, at);
+            let columns = get_u16(row, at + 2);
+            let single = kind & (ALONE | WIDES) != 0;
+            self.frame_run(col, columns, &pen, kind, &row[from..end], !single && before_end == col && col > 0 && before == pen);
+            before = pen;
+            before_end = if single {
+                0
+            } else {
+                col + columns
+            };
+            at = next_run(row, at);
+        }
+        self.finish(index, packed_wrapped(row), self.count);
+    }
+
+    /// The runs of a row in its first form.
+    fn flow(&mut self, row: &Row, framed: bool) -> usize {
+        let parts = &row.parts;
+        let count = parts.len();
+        let mut runs: usize = 0;
+        self.count = 0;
+        // The part before is of the same style, and so they are one run.
+        let mut joined = false;
+        let mut shown = false;
+        for n in 0..count {
+            let part = &parts[n];
+            let mut from = part.from;
+            let mut at = part.at;
+            let mut to = row.len;
+            let mut end = row.end;
+            let mut goes_on = false;
+            if n + 1 < count {
+                let next = &parts[n + 1];
+                to = next.from;
+                end = next.at;
+                goes_on = mates(part, next);
+                if goes_on && next.kind == 0 && !part.pen.shows_blank() && row.text[end - 1] == 0 && row.text[end - 2] == 32 {
+                    // This part ends with a blank. If nothing but blanks follows in this style, that one goes too.
+                    let last = n + 2 == count;
+                    let stop = if last {
+                        row.end
+                    } else {
+                        parts[n + 2].at
+                    };
+                    let mut k = end;
+                    while k < stop && row.text[k] == 32 {
+                        k += 1;
+                    }
+                    goes_on = k < stop || (!last && mates(next, &parts[n + 2]));
+                }
+            }
+            if part.kind & WIDES == 0 && !part.pen.shows_blank() {
+                // Blanks at both ends of a run are left out.
+                if part.kind == 0 {
+                    if !joined {
+                        let first = at;
+                        while at < end && row.text[at] == 32 {
+                            at += 1;
+                        }
+                        from += at - first;
+                    }
+                    if !goes_on {
+                        let last = end;
+                        while at < end && row.text[end - 1] == 32 {
+                            end -= 1;
+                        }
+                        to -= last - end;
+                    }
+                } else if !goes_on {
+                    // It starts with another character.
+                    while at < end && row.text[end - 2] == 32 && row.text[end - 1] == 0 {
+                        end -= 2;
+                        to -= 1;
+                    }
+                }
+            }
+            if at < end {
+                if framed {
+                    self.frame_run(from, to - from, &part.pen, part.kind, &row.text[at..end], joined && shown);
+                } else {
+                    let size = end - at;
+                    self.room(RUN_HEAD + TRAILER + size + SLACK);
+                    let start = self.len + RUN_HEAD;
+                    copy(&mut self.buf[start..], &row.text, at, size);
+                    self.head(from, to - from, &part.pen, start + size);
+                    self.end_run(0, part.pen.link, part.kind, false);
+                    runs += 1;
+                }
+            }
+            shown = at < end;
+            joined = goes_on;
+        }
+        if framed {
+            self.count
+        } else {
+            runs
+        }
+    }
+
+    fn runs(&mut self, row: &Row, graphemes: &Graphemes, framed: bool) -> usize {
+        if row.flow {
+            return self.flow(row, framed);
+        }
+        let end = row.used();
+        let cells = &row.cells[..end];
+        let mut runs: usize = 0;
+        let mut c: usize = 0;
+        while c < end {
+            let first = cells[c];
+            if first.is_blank() {
+                c += 1;
+                continue;
+            }
+            let start = c;
+            if first.is_cluster() {
+                let text = graphemes.text(first.ch).as_bytes();
+                self.room(RUN_HEAD + TRAILER + text.len());
+                let from = self.len + RUN_HEAD;
+                copy(&mut self.buf[from..from + text.len()], text, 0, text.len());
+                self.head(c, first.width(), &first, from + text.len());
+                self.end_run(runs, first.link, ALONE, framed);
+                c += first.width();
+                runs += 1;
+                continue;
+            }
+            // The run goes on over cuts where nothing changes. One between the halves of a wide character means nothing.
+            let half = first.width() - 1;
+            c = row.next_cut(c + half, end);
+            while c < end && same_style(&cells[c], &first) && !cells[c].is_cluster() {
+                c = row.next_cut(c + half, end);
+            }
+            if first.is_wide() {
+                if framed {
+                    let mut k = start;
+                    while k < c {
+                        self.room(RUN_HEAD + 4);
+                        let to = put_utf8(&mut self.buf, self.len + RUN_HEAD, cells[k].ch);
+                        self.head(k, 2, &first, to);
+                        self.end_run(runs, first.link, ALONE, true);
+                        runs += 1;
+                        k += 2;
+                    }
+                } else {
+                    let kind = self.text(&cells[start..c], 2, false);
+                    self.head(start, c - start, &first, self.wire);
+                    self.end_run(runs, first.link, kind | WIDES, false);
+                    runs += 1;
+                }
+                continue;
+            }
+            // Blanks at the end are left out.
+            let mut shown = c;
+            while cells[shown - 1].is_blank() {
+                shown -= 1;
+            }
+            let part = &cells[start..shown];
+            let kind = if row.ascii {
+                self.ascii(part);
+                0
+            } else {
+                self.text(part, 1, framed)
+            };
+            self.head(start, shown - start, &first, self.wire);
+            self.end_run(runs, first.link, kind, framed);
+            runs += 1;
+        }
+        runs
+    }
+
+    /// Writes the characters behind the place for a head, and leaves the end in `wire`.
+    fn ascii(&mut self, cells: &[Cell]) {
+        let n = cells.len();
+        self.room(RUN_HEAD + TRAILER + n);
+        let from = self.len + RUN_HEAD;
+        let text = &mut self.buf[from..from + n];
+        for k in 0..n {
+            text[k] = cells[k].ch as u8;
+        }
+        self.wire = from + n;
+    }
+
+    /// The same for characters of any kind, each `width` columns wide. Gives the kind of the text.
+    fn text(&mut self, cells: &[Cell], width: usize, utf8: bool) -> u8 {
+        let mut any: u32 = 0;
+        for k in 0..cells.len() {
+            any |= cells[k].ch;
+        }
+        if any < 0x80 {
+            self.ascii(cells);
+            return 0;
+        }
+        self.room(RUN_HEAD + TRAILER + 4 * cells.len() + 4);
+        let mut at = self.len + RUN_HEAD;
+        if any < 0x10000 && !utf8 {
+            let n = cells.len() / width;
+            let text = &mut self.buf[at..at + 2 * n];
+            if width == 2 {
+                for k in 0..n {
+                    let ch = cells[2 * k].ch;
+                    text[2 * k] = ch as u8;
+                    text[2 * k + 1] = (ch >> 8) as u8;
+                }
+            } else {
+                for k in 0..n {
+                    let ch = cells[k].ch;
+                    text[2 * k] = ch as u8;
+                    text[2 * k + 1] = (ch >> 8) as u8;
+                }
+            }
+            self.wire = at + 2 * n;
+            return SHORTS;
+        }
+        let mut k: usize = 0;
+        while k < cells.len() {
+            at = put_utf8(&mut self.buf, at, cells[k].ch);
+            k += width;
+        }
+        self.wire = at;
+        0
+    }
 }
 
 pub fn packed_wrapped(row: &[u8]) -> bool {
@@ -458,7 +1317,17 @@ pub fn unpack_row(row: &[u8], graphemes: &mut Graphemes, cells: &mut Vec<Cell>) 
         };
         let len = get_u16(row, at + 14);
         let from = at + RUN_HEAD;
-        if row[from + len + 2] == 1 {
+        let kind = row[from + len + 2];
+        if kind & WIDES != 0 {
+            let mut i = from;
+            while i < from + len {
+                let (cp, size) = char_at(row, i, kind);
+                cell.ch = cp;
+                cells.push(cell.as_wide());
+                cells.push(cell.as_spacer());
+                i += size;
+            }
+        } else if kind & ALONE != 0 {
             let (cp, size) = utf8_at(row, from);
             cell.ch = if size == len {
                 cp
@@ -474,7 +1343,7 @@ pub fn unpack_row(row: &[u8], graphemes: &mut Graphemes, cells: &mut Vec<Cell>) 
         } else {
             let mut i = from;
             while i < from + len {
-                let (cp, size) = utf8_at(row, i);
+                let (cp, size) = char_at(row, i, kind);
                 cell.ch = cp;
                 cells.push(cell);
                 i += size;

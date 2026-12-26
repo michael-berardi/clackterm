@@ -1,14 +1,27 @@
 // The terminal: screen, cursor, scrolling, printing, and what the user does with the viewport.
 
 use crate::cell:: {
-    is_combining, is_regional, wcwidth, Attrs, Cell, Graphemes, Row, BLANK
+    is_combining, is_regional, palette, rgb, wcwidth, Attrs, Cell, Graphemes, Screen, BLANK, SHORTS, WIDES
 };
+use crate::control::styled;
 use crate::frame::View;
 use crate::links::Links;
 use crate::parser:: {
-    Action, Parser
+    ascii_end, read_last, read_pair, Action, Parser
 };
 use crate::scrollback::Scrollback;
+use crate::width::Widths;
+
+/// The eight bytes of a list from a place on, the first one lowest.
+macro_rules!eight {
+    ($b: expr, $at: expr) => {
+        {
+            let p = &$b[$at..$at + 8];
+            p[0] as u64 | (p[1] as u64) << 8 | (p[2] as u64) << 16 | (p[3] as u64) << 24 | (p[4] as u64) << 32 | (p[5] as u64) << 40
+            | (p[6] as u64) << 48 | (p[7] as u64) << 56
+        }
+    };
+}
 
 /// How long `CSI ? 2026 h` may hold back frames.
 pub const SYNC_LIMIT_MS: i64 = 150;
@@ -133,12 +146,13 @@ pub struct Terminal {
     pub (crate) cols: usize,
     pub (crate) rows: usize,
     /// The screen in use, and the other one of primary and alternate.
-    pub (crate) screen: Vec<Row>,
-    pub (crate) other: Vec<Row>,
+    pub (crate) screen: Screen,
+    pub (crate) other: Screen,
     pub (crate) alt: bool,
     pub (crate) history: Scrollback,
     pub (crate) graphemes: Graphemes,
     pub (crate) links: Links,
+    widths: Widths,
     sweep_at: usize,
     pub (crate) parser: Parser,
     pub (crate) cur: Cursor,
@@ -166,14 +180,6 @@ pub struct Terminal {
     pub (crate) bell: bool,
     pub (crate) last_char: u32,
     pub (crate) sync_since: i64,
-}
-
-fn blank_rows(rows: usize, cols: usize) -> Vec<Row> {
-    let mut v: Vec<Row> = Vec::with_capacity(rows);
-    for _ in 0..rows {
-        v.push(Row::new(cols));
-    }
-    v
 }
 
 pub (crate) fn default_tabs(cols: usize) -> Vec<bool> {
@@ -241,12 +247,13 @@ impl Terminal {
         Terminal {
             cols: cols,
             rows: rows,
-            screen: blank_rows(rows, cols),
-            other: blank_rows(rows, cols),
+            screen: Screen::new(rows, cols),
+            other: Screen::new(rows, cols),
             alt: false,
             history: Scrollback::new(scrollback_limit),
             graphemes: Graphemes::new(),
             links: Links::new(),
+            widths: Widths::new(),
             sweep_at: SWEEP_AT,
             parser: Parser::new(),
             cur: Cursor::new(),
@@ -326,7 +333,7 @@ impl Terminal {
     /// The cell of the live screen.
     pub fn cell(&self, row: usize, col: usize) -> Option<Cell> {
         if row < self.rows && col < self.cols {
-            Some(self.screen[row].cells[col])
+            Some(self.screen.at(row).cell(col))
         } else {
             None
         }
@@ -352,14 +359,43 @@ impl Terminal {
         let mut i: usize = 0;
         while i < n {
             if self.parser.idle() {
-                let mut j = i;
-                while j < n && bytes[j] >= 0x20 && bytes[j] < 0x7f {
-                    j += 1;
-                }
-                if j > i {
-                    self.print_ascii(&bytes[i..j]);
-                    i = j;
+                let b = bytes[i];
+                if b >= 0x20 && b < 0x7f {
+                    let end = ascii_end(bytes, i + 1);
+                    self.print_ascii(bytes, i, end);
+                    i = end;
                     continue;
+                }
+                if b == 0x0a || b == 0x0d {
+                    self.execute(b);
+                    i += 1;
+                    continue;
+                }
+                if b >= 0xc2 {
+                    let end = self.print_utf8(bytes, i);
+                    if end > i {
+                        i = end;
+                        continue;
+                    }
+                } else if b == 0x1b && i + 1 < n && bytes[i + 1] == b'[' {
+                    if n - i >= 24 {
+                        let end = self.common_csi(bytes, i);
+                        if end > 0 {
+                            i = end;
+                            continue;
+                        }
+                    }
+                    let end = self.parser.read_csi(bytes, i + 2);
+                    if end > 0 {
+                        let last = bytes[end - 1];
+                        if last == b'm' && self.parser.prefix == 0 {
+                            self.cur.pen = styled(self.cur.pen, &self.parser);
+                        } else {
+                            self.csi(last);
+                        }
+                        i = end;
+                        continue;
+                    }
                 }
             }
             match self.parser.step(bytes[i]) {
@@ -497,12 +533,7 @@ impl Terminal {
 
     /// If a wide character lies across the left edge of column `c`, both halves of it go.
     pub (crate) fn split_wide(&mut self, r: usize, c: usize) {
-        let row = &mut self.screen[r];
-        if c > 0 && c < row.cells.len() && row.cells[c].is_spacer() {
-            let empty = Cell::erased(row.cells[c].bg);
-            row.cells[c - 1] = empty;
-            row.cells[c] = empty;
-        }
+        self.screen.at_mut(r).split_wide(c);
     }
 
     /// Clears columns `from` up to `to` of row `r`.
@@ -510,13 +541,13 @@ impl Terminal {
         self.split_wide(r, from);
         self.split_wide(r, to);
         let empty = self.erased();
-        self.screen[r].cells[from..to].fill(empty);
+        self.screen.at_mut(r).erase(from, to, empty);
         self.mark(r);
     }
 
     pub (crate) fn clear_row(&mut self, r: usize) {
         let empty = self.erased();
-        self.screen[r].clear(empty);
+        self.screen.at_mut(r).clear(empty);
         self.mark(r);
     }
 
@@ -524,8 +555,7 @@ impl Terminal {
     pub (crate) fn scroll_up(&mut self, top: usize, bottom: usize, keep: bool) {
         let keeps = keep && top == 0 && !self.alt && self.history.limit() > 0;
         if keeps {
-            let row = &self.screen[0];
-            let dropped = self.history.push(&row.cells, row.wrapped, &self.graphemes);
+            let dropped = self.history.push(self.screen.at(0), &self.graphemes);
             if self.offset > 0 {
                 if dropped && self.offset == self.history.len() {
                     // The row at the top of the viewport is gone.
@@ -536,9 +566,8 @@ impl Terminal {
             }
         }
         let empty = self.erased();
-        let mut row = self.screen.remove(top);
-        row.clear(empty);
-        self.screen.insert(bottom, row);
+        self.screen.up(top, bottom);
+        self.screen.at_mut(bottom).clear(empty);
         if keeps && self.offset > 0 {
             // What the user reads stays where it is. Only the new row and those under the region moved.
             self.mark_rows(bottom, self.rows);
@@ -551,9 +580,8 @@ impl Terminal {
 
     pub (crate) fn scroll_down(&mut self, top: usize, bottom: usize) {
         let empty = self.erased();
-        let mut row = self.screen.remove(bottom);
-        row.clear(empty);
-        self.screen.insert(top, row);
+        self.screen.down(top, bottom);
+        self.screen.at_mut(top).clear(empty);
         self.mark_rows(top, bottom + 1);
     }
 
@@ -579,40 +607,87 @@ impl Terminal {
     fn wrap(&mut self) {
         self.index();
         self.cur.col = 0;
-        self.screen[self.cur.row].wrapped = true;
+        self.screen.at_mut(self.cur.row).wrapped = true;
     }
 
-    fn print_ascii(&mut self, text: &[u8]) {
+    /// The sequences that full-screen programs are full of: a color of 256 or 16 million, and a place for the cursor. `at`
+    /// is their first byte, and there are 24. Gives the place behind the sequence, or 0 if it is another one.
+    fn common_csi(&mut self, bytes: &[u8], at: usize) -> usize {
+        let head = eight!(bytes, at) & 0x00ff_ffff_ffff_ffff;
+        // ESC [ 3 8 ; 2 ; and the same with 48 and 5.
+        let kind = head & 0x00ff_00ff_ff00_ffff;
+        if kind == 0x003b_003b_3800_5b1b {
+            let back = (head >> 16) as u8;
+            let of = (head >> 40) as u8;
+            if back != b'3' && back != b'4' {
+                return 0;
+            }
+            let mut color: u32 = 0;
+            let mut end = at + 7;
+            if of == b'2' {
+                let (r, g, next, size) = read_pair(eight!(bytes, end));
+                if size == 0 || next != b';' || r > 255 || g > 255 {
+                    return 0;
+                }
+                end += size;
+                let (b, more) = read_last(eight!(bytes, end));
+                if more == 0 || b > 255 {
+                    return 0;
+                }
+                end += more;
+                color = rgb(r, g, b);
+            } else {
+                let (index, size) = read_last(eight!(bytes, end));
+                if of != b'5' || size == 0 || index > 255 {
+                    return 0;
+                }
+                end += size;
+                color = palette(index);
+            }
+            if back == b'3' {
+                self.cur.pen.fg = color;
+            } else {
+                self.cur.pen.bg = color;
+            }
+            return end;
+        }
+        let (row, col, last, size) = read_pair(eight!(bytes, at + 2));
+        if size == 0 || last != b'H' {
+            return 0;
+        }
+        self.to_row(row.saturating_sub(1) as usize);
+        self.to_col(col.saturating_sub(1) as usize);
+        at + 2 + size
+    }
+
+    /// Prints the ASCII from `at` up to `end`.
+    fn print_ascii(&mut self, bytes: &[u8], at: usize, end: usize) {
         if self.modes.insert || self.cur.charset() != Charset::Ascii {
-            for b in text {
-                self.print(*b as u32);
+            for k in at..end {
+                self.print(bytes[k] as u32);
             }
             return;
         }
-        let n = text.len();
-        let mut i: usize = 0;
-        while i < n {
+        let mut i = at;
+        while i < end {
             if self.cur.wrap_next {
                 if self.modes.autowrap {
                     self.wrap();
                 } else {
                     // Without autowrap everything lands in the last column, and the last character stays.
-                    i = n - 1;
+                    i = end - 1;
                 }
             }
             let col = self.cur.col;
-            let take = std::cmp::min(n - i, self.cols - col);
+            let take = std::cmp::min(end - i, self.cols - col);
             let r = self.cur.row;
-            self.split_wide(r, col);
-            self.split_wide(r, col + take);
             let pen = self.cur.pen;
-            let part = &text[i..i + take];
-            let cells = &mut self.screen[r].cells[col..col + take];
-            for k in 0..take {
-                cells[k] = Cell {
-                    ch: part[k] as u32, fg: pen.fg, bg: pen.bg, attrs: pen.attrs, link: pen.link
-                };
+            let row = self.screen.at_mut(r);
+            if !row.is_empty_from(col) {
+                row.split_wide(col);
+                row.split_wide(col + take);
             }
+            row.put_ascii(col, bytes, i, i + take, pen);
             self.mark(r);
             i += take;
             if col + take >= self.cols {
@@ -622,7 +697,120 @@ impl Terminal {
                 self.cur.col = col + take;
             }
         }
-        self.last_char = text[n - 1] as u32;
+        self.last_char = bytes[end - 1] as u32;
+    }
+
+    /// Prints whole characters outside ASCII from `at` on. Gives the place behind them: `at` if there is none.
+    fn print_utf8(&mut self, bytes: &[u8], at: usize) -> usize {
+        let mut i = at;
+        let (mut cp, mut size) = decoded(bytes, i);
+        while size > 0 {
+            let width = self.widths.get(cp);
+            if width == 0 || self.modes.insert || is_regional(cp) {
+                self.print(cp);
+                i += size;
+                (cp, size) = decoded(bytes, i);
+                continue;
+            }
+            if self.cur.wrap_next && self.modes.autowrap {
+                self.wrap();
+            }
+            if self.cur.col + width > self.cols {
+                self.print(cp);
+                i += size;
+                (cp, size) = decoded(bytes, i);
+                continue;
+            }
+            // From here to the edge of the screen there is nothing but writing cells.
+            let r = self.cur.row;
+            let pen = self.cur.pen;
+            let mut col = self.cur.col;
+            let row = self.screen.at_mut(r);
+            if row.flows(col) {
+                let text = row.begin(col, if width == 2 {
+                    SHORTS | WIDES
+                } else {
+                    SHORTS
+                }, pen);
+                let mut k: usize = 0;
+                // Most of it has three bytes. Two characters at once:
+                let mut pairs = std::cmp::min((self.cols - col) / (2 * width), (bytes.len() - i) / 8);
+                while pairs > 0 {
+                    let word = eight!(bytes, i);
+                    let one = ((word & 0x0f) << 12 | (word >> 2) & 0x0fc0 | (word >> 16) & 0x3f) as u32;
+                    let two = ((word >> 12) & 0xf000 | (word >> 26) & 0x0fc0 | (word >> 40) & 0x3f) as u32;
+                    if word & 0xc0c0_f0c0_c0f0 != 0x8080_e080_80e0 || self.widths.known(one) != width || self.widths.known(two) != width || one < 0x800
+                    || two < 0x800 {
+                        break;
+                    }
+                    let to = &mut text[k..k + 4];
+                    let both = one | two << 16;
+                    to[0] = both as u8;
+                    to[1] = (both >> 8) as u8;
+                    to[2] = (both >> 16) as u8;
+                    to[3] = (both >> 24) as u8;
+                    cp = two;
+                    k += 4;
+                    col += 2 * width;
+                    i += 6;
+                    pairs -= 1;
+                }
+                if k > 0 {
+                    self.last_char = cp;
+                }
+                while col + width <= self.cols && i + 3 <= bytes.len() {
+                    let part = &bytes[i..i + 3];
+                    let (a, x, y) = (part[0] as u32 ^ 0xe0, part[1] as u32 ^ 0x80, part[2] as u32 ^ 0x80);
+                    cp = a << 12 | x << 6 | y;
+                    size = 3;
+                    if a > 0x0f || x | y > 0x3f || cp < 0x800 || cp & 0xf800 == 0xd800 {
+                        (cp, size) = decoded_short(bytes, i);
+                        if size == 0 {
+                            break;
+                        }
+                    }
+                    if self.widths.get(cp) != width {
+                        break;
+                    }
+                    let to = &mut text[k..k + 2];
+                    to[0] = cp as u8;
+                    to[1] = (cp >> 8) as u8;
+                    self.last_char = cp;
+                    k += 2;
+                    col += width;
+                    i += size;
+                }
+                row.finish(col, k);
+            }
+            let start = col;
+            (cp, size) = decoded(bytes, i);
+            if size > 0 && col + width <= self.cols && self.widths.get(cp) == width && !is_regional(cp) {
+                row.open();
+                let fresh = row.is_empty_from(col);
+                while size > 0 && col + width <= self.cols && self.widths.get(cp) == width && !is_regional(cp) {
+                    if !fresh {
+                        row.split_wide(col);
+                        row.split_wide(col + width);
+                    }
+                    row.set(col, Cell {
+                        ch: cp,..pen
+                    }, width);
+                    self.last_char = cp;
+                    col += width;
+                    i += size;
+                    (cp, size) = decoded(bytes, i);
+                }
+                row.wrote(start, col);
+            }
+            if col >= self.cols {
+                self.cur.col = self.cols - 1;
+                self.cur.wrap_next = true;
+            } else {
+                self.cur.col = col;
+            }
+            self.mark(r);
+        }
+        i
     }
 
     pub (crate) fn print(&mut self, cp: u32) {
@@ -670,12 +858,7 @@ impl Terminal {
         let cell = Cell {
             ch: cp,..self.cur.pen
         };
-        if width == 2 {
-            self.screen[r].cells[c] = cell.as_wide();
-            self.screen[r].cells[c + 1] = cell.as_spacer();
-        } else {
-            self.screen[r].cells[c] = cell;
-        }
+        self.screen.at_mut(r).put(c, cell, width);
         self.mark(r);
         self.advance(width);
     }
@@ -698,7 +881,7 @@ impl Terminal {
             }
             c -= 1;
         }
-        if c > 0 && self.screen[self.cur.row].cells[c].is_spacer() {
+        if c > 0 && self.screen.at(self.cur.row).cell(c).is_spacer() {
             c -= 1;
         }
         Some(c)
@@ -707,8 +890,7 @@ impl Terminal {
     fn combine(&mut self, cp: u32) {
         if let Some(c) = self.before_cursor() {
             let r = self.cur.row;
-            let ch = self.screen[r].cells[c].ch;
-            self.screen[r].cells[c].ch = self.graphemes.extend(ch, cp);
+            self.screen.at_mut(r).extend(c, cp, &mut self.graphemes);
             self.mark(r);
         }
     }
@@ -720,14 +902,13 @@ impl Terminal {
         }
         let r = self.cur.row;
         if let Some(c) = self.before_cursor() {
-            let first = self.screen[r].cells[c];
+            let first = self.screen.at(r).cell(c);
             if is_regional(first.ch) && c + 1 == self.cur.col {
                 self.split_wide(r, c + 2);
                 let flag = Cell {
                     ch: self.graphemes.extend(first.ch, cp),..first
                 };
-                self.screen[r].cells[c] = flag.as_wide();
-                self.screen[r].cells[c + 1] = flag.as_spacer();
+                self.screen.at_mut(r).put(c, flag, 2);
                 self.mark(r);
                 self.advance(1);
                 return true;
@@ -743,7 +924,7 @@ impl Terminal {
         self.split_wide(r, c);
         self.split_wide(r, self.cols - n);
         let empty = self.erased();
-        let cells = &mut self.screen[r].cells;
+        let cells = self.screen.at_mut(r).open_cells();
         cells.copy_within(c..self.cols - n, c + n);
         cells[c..c + n].fill(empty);
         self.mark(r);
@@ -756,7 +937,7 @@ impl Terminal {
         self.split_wide(r, c);
         self.split_wide(r, c + n);
         let empty = self.erased();
-        let cells = &mut self.screen[r].cells;
+        let cells = self.screen.at_mut(r).open_cells();
         cells.copy_within(c + n..self.cols, c);
         cells[self.cols - n..self.cols].fill(empty);
         self.mark(r);
@@ -825,7 +1006,7 @@ impl Terminal {
         self.last_char = 0;
         self.clear_history();
         self.clear_screen();
-        for row in self.other.iter_mut() {
+        for row in self.other.list().iter_mut() {
             row.clear(BLANK);
         }
     }
@@ -837,15 +1018,8 @@ impl Terminal {
         let mut links = self.links.unused();
         let mut texts = vec![true; self.graphemes.capacity()];
         for screen in [&self.screen, &self.other] {
-            for row in screen {
-                for cell in &row.cells {
-                    if cell.link != 0 {
-                        links[cell.link as usize] = false;
-                    }
-                    if cell.is_cluster() {
-                        texts[cell.cluster()] = false;
-                    }
-                }
+            for r in 0..self.rows {
+                screen.at(r).mark(&mut links, &mut texts);
             }
         }
         for link in [self.cur.pen.link, self.saved.pen.link, self.other_saved.pen.link] {
@@ -875,5 +1049,47 @@ pub (crate) fn pen_link(pen: Cell, link: u16) -> Cell {
         Cell {
             link: link,..pen_with(pen, Attrs::HAS_HYPERLINK, 0)
         }
+    }
+}
+
+/// The character of 2 or 3 bytes at `at`, and its length: 0 if there is none that is whole and valid.
+fn decoded_short(b: &[u8], at: usize) -> (u32, usize) {
+    if b.len() < at + 3 {
+        return (0, 0);
+    }
+    let part = &b[at..at + 3];
+    let (a, x, y) = (part[0] as u32, part[1] as u32 ^ 0x80, part[2] as u32 ^ 0x80);
+    let cp = (a & 0x0f) << 12 | x << 6 | y;
+    // Neither too long a form nor half of a surrogate pair.
+    if a >> 4 == 0x0e && x | y < 0x40 && cp >= 0x800 && cp & 0xf800 != 0xd800 {
+        return (cp, 3);
+    }
+    if a >= 0xc2 && a < 0xe0 && x < 0x40 {
+        ((a & 0x1f) << 6 | x, 2)
+    } else {
+        (0, 0)
+    }
+}
+
+/// The character outside ASCII at `at`, and its length: 0 if it is not whole, or not valid.
+fn decoded(b: &[u8], at: usize) -> (u32, usize) {
+    let short = decoded_short(b, at);
+    if short.1 > 0 {
+        return short;
+    }
+    let left = b.len() - at;
+    // At the end of the input there may be two bytes and no third.
+    if left == 2 && b[at] >= 0xc2 && b[at] < 0xe0 && b[at + 1] & 0xc0 == 0x80 {
+        return ((b[at] as u32 & 0x1f) << 6 | (b[at + 1] as u32 & 0x3f), 2);
+    }
+    if left < 4 {
+        return (0, 0);
+    }
+    let (a, x, y, z) = (b[at] as u32, b[at + 1] as u32 ^ 0x80, b[at + 2] as u32 ^ 0x80, b[at + 3] as u32 ^ 0x80);
+    let cp = (a & 0x07) << 18 | x << 12 | y << 6 | z;
+    if a >> 3 != 0x1e || x | y | z > 0x3f || cp < 0x10000 || cp > 0x10ffff {
+        (0, 0)
+    } else {
+        (cp, 4)
     }
 }

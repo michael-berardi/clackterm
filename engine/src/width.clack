@@ -149,3 +149,54 @@ pub fn wcwidth(cp: u32) -> usize {
         1
     }
 }
+
+const UNKNOWN: u8 = 3;
+
+/// `wcwidth` of the first 65536 code points from a table. A block of 256 is worked out when it is first asked for.
+pub struct Widths {
+    /// Where the block is in `known`, or 0.
+    blocks: Vec<u8>,
+    known: Vec<u8>,
+}
+
+impl Widths {
+    pub fn new() -> Widths {
+        Widths {
+            blocks: vec![0; 256], known: vec![UNKNOWN; 256]
+        }
+    }
+
+    /// The width of a code point below 65536 if its block is there, or else `UNKNOWN`.
+    pub fn known(&self, cp: u32) -> usize {
+        self.known[self.blocks[(cp >> 8) as usize] as usize * 256 + (cp & 0xff) as usize] as usize
+    }
+
+    pub fn get(&mut self, cp: u32) -> usize {
+        if cp > 0xffff {
+            return wcwidth(cp);
+        }
+        let block = (cp >> 8) as usize;
+        if self.blocks[block] == 0 {
+            self.learn(block);
+        }
+        self.known(cp)
+    }
+
+    fn learn(&mut self, block: usize) {
+        let first = (block as u32) << 8;
+        let start = self.known.len();
+        for k in 0..256 {
+            self.known.push(wcwidth(first + k) as u8);
+        }
+        // Whole blocks of one width, such as those of Chinese, share their place.
+        let mut at = start / 256;
+        for old in 1..at {
+            if self.known[old *256..old *256 + 256] == self.known[start..start + 256] {
+                self.known.truncate(start);
+                at = old;
+                break;
+            }
+        }
+        self.blocks[block] = at as u8;
+    }
+}

@@ -162,7 +162,7 @@ async function run(): Promise<void> {
   equal(take(), ["data:x\ry"], "plain paste");
 
   // Mouse-tracking application, alternate screen, bracketed paste.
-  term.applyFrame(encodeFrame({ ...base, title: undefined, flags: 0x1d, mouse: 0x13, seq: 2, extra: 2 }));
+  term.applyFrame(encodeFrame({ ...base, title: undefined, flags: 0x1f, mouse: 0x13, seq: 2, extra: 2 }));
   equal(take(), ["bell"], "bell");
   click(3.5, 0);
   equal(take(), ["data:\x1b[<0;4;1M", "data:\x1b[<0;4;1m"], "click reaches the application");
@@ -183,6 +183,12 @@ async function run(): Promise<void> {
   key("a");
   equal(take(), ["scroll:1"], "disabled stdin still scrolls, fractions accumulate");
   term.setDisableStdin(false);
+
+  // Primary-screen app with SGR click tracking (no alt screen): clicks reach the app, wheel scrolls local history.
+  term.applyFrame(encodeFrame({ ...base, title: undefined, flags: 0x1d, mouse: 0x13, seq: 3 }));
+  click(3.5, 0);
+  wheel(-lineCss * 2.01);
+  equal(take(), ["data:\x1b[<0;4;1M", "data:\x1b[<0;4;1m", "scroll:2"], "primary screen click reports, wheel scrolls");
 
   // Selection follows its text while scrolling, and clears when overwritten.
   term.applyFrame(encodeFrame({ ...base, seq: 3 }));

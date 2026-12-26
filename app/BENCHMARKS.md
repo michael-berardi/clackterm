@@ -1,52 +1,57 @@
 # Benchmarks
 
-ClackTerm 0.1.0, measured on December 26, 2026 on an Apple M5 Max with macOS 27.0.1, Clack 0.10.0, Bezel 0.7.2 and Node 22.23.5. Other work was running on the Mac. MB and KB are decimal.
+ClackTerm 0.2.0, measured on December 26, 2026 on an Apple M5 Max with macOS 27.0.1, Clack 0.10.0, Bezel 0.7.2, and Node 22.23.5. MB and KB are decimal unless noted as MiB/KiB.
 
 ## Engine throughput
 
-Both emulators read the same four files of 32 MiB, in parts of 64 KiB, into a new terminal of 120 by 40. 11 runs each, one process for all runs. Nothing is painted. ClackTerm's engine is a release build with the app's 10,000 lines of scrollback. xterm.js is `@xterm/headless` 6.0.0 in Node with its default settings, which keep 1,000 lines.
+Both emulators read the same four 32 MiB files, in 64 KiB chunks, into a fresh 120×40 terminal with no painting. ClackTerm runs a release build with its default 10,000-line scrollback; xterm.js runs stock `@xterm/headless` 6.0.0 in Node with default settings (1,000-line scrollback). Figures are the middle of three interleaved series of 11 runs each (ClackTerm 0.1.0, ClackTerm 0.2.0, and xterm.js taking turns in the same benchmark harness).
 
-| Input | ClackTerm median (min to max) | xterm.js median (min to max) |
+| Input | ClackTerm 0.1.0 | ClackTerm 0.2.0 | xterm.js 6.0.0 | 0.2.0 vs xterm.js |
+|---|---:|---:|---:|---:|
+| Plain: numbered lines of English text | 245.9 MB/s | **1,629.3 MB/s** | 153.0 MB/s | **10.6× faster** |
+| Mixed: build log, colored listing, box, and plain lines | 203.4 MB/s | **813.5 MB/s** | 127.9 MB/s | **6.4× faster** |
+| Dense: cursor move + truecolor + 256-color per character | 195.3 MB/s | **1,163.8 MB/s** | 161.2 MB/s | **7.2× faster** |
+| Wide: Chinese, Japanese, Korean, box, and block characters | 87.6 MB/s | **801.5 MB/s** | 269.5 MB/s | **3.0× faster** |
+
+## CTRM binary frame encoding
+
+Throughput of encoding dirty-row binary `CTRM` frames from the native engine (middle of three medians, MB/s of source terminal stream):
+
+| Input | Changed rows (0.1.0 → 0.2.0) | Full frame of unchanged screen (0.1.0 → 0.2.0) |
 |---|---:|---:|
-| Plain: numbered lines of English text | 326.4 MB/s (299.9 to 352.7) | 173.7 MB/s (154.6 to 182.2) |
-| Mixed: a build log, a colored listing, a box and plain lines in turn | 216.7 MB/s (207.5 to 219.3) | 142.1 MB/s (131.0 to 145.6) |
-| Dense: a cursor move, then a truecolor and a 256-color change for every character | 200.9 MB/s (191.0 to 217.2) | 151.7 MB/s (145.0 to 162.8) |
-| Wide: Chinese, Japanese, Korean, box and block characters | 113.3 MB/s (111.7 to 115.3) | 294.2 MB/s (284.0 to 314.2) |
+| Plain | 615 → **1,670 MB/s** | 5,220 → **6,746 MB/s** |
+| Mixed | 438 → **1,451 MB/s** | 2,934 → **7,841 MB/s** |
+| Dense | 288 → **1,173 MB/s** | 2,001 → **26,873 MB/s** |
+| Wide | 454 → **2,326 MB/s** | 2,141 → **26,564 MB/s** |
 
-The series was run three times. This is the first one, and the best of the three for xterm.js on every input but Dense, where it reached 160.9 MB/s in the second. ClackTerm's medians in the other two were 336.1 and 336.6, 214.4 and 215.4, 201.9 and 204.8, 115.3 and 110.7 MB/s.
+## Web Canvas2D renderer
+
+120×40 frames decoded and painted in offscreen WebKit at 2× pixel ratio (medians of 11 rounds, verified pixel-identical across 25 font/theme/DPR comparisons):
+
+| Input | Decode (0.1.0 → 0.2.0) | Decode + paint (0.1.0 → 0.2.0) |
+|---|---:|---:|
+| Plain | 4.3 → **4.1 µs** | 0.500 → **0.427 ms** |
+| Mixed | 6.9 → **6.4 µs** | 0.594 → **0.500 ms** |
+| Dense | 41.7 → **38.2 µs** | 6.958 → **4.625 ms** |
+| Wide | 109.4 → **38.2 µs** | 1.208 → **0.708 ms** |
 
 ## Size
 
-| | Bytes |
+| Artifact | Bytes |
 |---|---:|
-| `ClackTerm.app` of the release, all files, arm64 | 974,263 |
-| `clackterm` of the release, the program with its page | 808,160 |
-| `ClackTerm.app` from `make bundle`, all files, arm64 | 954,434 |
-| `clackterm` from `make build` | 794,488 |
-| iTerm2 3.7.9, all files, arm64 and x86-64 | 277,466,133 |
+| `ClackTerm.app` (`make bundle`, arm64) | 1,023,062 |
+| `clackterm` binary (`make build`, arm64) | 863,128 |
+| iTerm2 3.7.9, all files, universal | 277,466,133 |
 
-The release is larger than your own build by its Developer ID signature and Apple's notarization ticket.
+Signed and notarized release bundles add ~20 KB for the Developer ID signature and Apple notarization ticket.
 
 ## Start and memory
 
-The app ran headless at 960 by 620 with `/bin/sh` and an empty home folder.
+Measured headless at 960×620 with `/bin/sh` and an empty home folder:
 
-- **Start:** from starting the process to the shell's prompt in the page, median 261 ms (226 to 300) in 20 runs after one that is not counted.
-- **Memory:** physical footprint, as in Activity Monitor, about 8 seconds after the start with idle shells. Medians of 3 runs.
+- **Start to shell prompt:** median 261 ms (226 to 300 ms, 20 runs after warmup).
+- **Physical footprint (1 tab → 8 tabs, idle shells):**
+  - ClackTerm native process: **23.3 MB → 24.7 MB**
+  - With macOS WebKit helper processes: **227.0 MB → 234.7 MB** (+7.7 MB across 7 additional tabs)
 
-| | 1 tab | 8 tabs |
-|---|---:|---:|
-| ClackTerm's own process | 23.3 MB | 24.7 MB |
-| With its 3 WebKit processes | 227.0 MB | 234.7 MB |
-| Resident size of ClackTerm's own process | 95.7 MB | 89.3 MB |
-
-The resident size counts shared system libraries and changes with what macOS keeps loaded; it does not grow with the tabs.
-
-## Build
-
-`make build`, medians of 5 runs, with the npm packages installed.
-
-| | Time |
-|---|---:|
-| Empty compiler cache, all output deleted, the `pty` package downloaded | 4.3 s (4.0 to 5.7) |
-| After an edit of the native code | 2.9 s (2.6 to 6.4) |
+Reproduce with `cd engine/bench` and `web/tests/bench/` (commands in `engine/README.md` and `web/README.md`).

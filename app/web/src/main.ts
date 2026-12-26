@@ -4,7 +4,7 @@ import {
   ClackTermSurface, THEMES, decodeFrame, parseColor,
   type DecodedFrame, type ThemeName,
 } from "../../../web/src/index.ts";
-import { neighbour, quotePaths, type Direction } from "./logic.ts";
+import { glassOpacity, neighbour, quotePaths, savedOpacity, type Direction } from "./logic.ts";
 
 interface Bezel {
   invoke(command: string, payload?: unknown): Promise<any>;
@@ -58,6 +58,8 @@ const save = (key: string, value: string): void => {
 
 const savedTheme = saved("theme") ?? "";
 let themeName: ThemeName = savedTheme in THEMES ? (savedTheme as ThemeName) : "pareto-dark";
+/** Percent, each theme its own: what reads well over a desktop differs. */
+let opacity = 100;
 let fontSize = Number(saved("fontSize")) || FONT_SIZE.normal;
 
 // ------------------------------------------------------------------ panes
@@ -83,6 +85,7 @@ class Pane {
     this.element.append(host);
     this.surface = new ClackTermSurface(host, {
       theme: THEMES[themeName],
+      allowTransparency: true,
       fontSize,
       lineHeight: 1.1,
       minimumContrastRatio: 1,
@@ -253,6 +256,7 @@ class Tab {
   active!: Pane;
 
   constructor(cwd: string) {
+    this.button.setAttribute("role", "presentation");
     this.name.type = "button";
     this.name.setAttribute("role", "tab");
     this.name.onclick = () => select(this);
@@ -524,24 +528,31 @@ const finder = {
 
 // ------------------------------------------------------------- appearance
 
+const rgbOf = (color: string): number => parseColor(color)!.rgb;
+
 function applyTheme(name: ThemeName): void {
   themeName = name;
   save("theme", name);
   const theme = THEMES[name];
-  const rgb = (color: string): number[] => {
-    const n = parseColor(color)!.rgb;
-    return [n >> 16, (n >> 8) & 255, n & 255];
-  };
-  const background = rgb(theme.background!);
-  const dark = background[0]! * 0.299 + background[1]! * 0.587 + background[2]! * 0.114 < 128;
-  const root = document.documentElement.style;
-  root.setProperty("--bg", theme.background!);
-  root.setProperty("--fg", theme.foreground!);
-  root.setProperty("--accent", theme.blue!);
-  root.colorScheme = dark ? "dark" : "light";
+  const background = rgbOf(theme.background!);
+  const foreground = rgbOf(theme.foreground!);
+  const parts = (n: number): number[] => [n >> 16, (n >> 8) & 255, n & 255];
+  const [r, g, b] = parts(background);
+  const dark = r! * 0.299 + g! * 0.587 + b! * 0.114 < 128;
+  const root = document.documentElement;
+  root.style.setProperty("--bg", theme.background!);
+  root.style.setProperty("--fg", theme.foreground!);
+  root.style.setProperty("--accent", theme.blue!);
+  root.style.colorScheme = root.dataset.tone = dark ? "dark" : "light";
   for (const tab of tabs) for (const pane of tab.panes) pane.surface.setTheme(theme);
-  native("set_theme", { background, foreground: rgb(theme.foreground!), dark }).catch(problem);
+  native("set_theme", { background: parts(background), foreground: parts(foreground), dark }).catch(problem);
   bezel.invoke("bezel.window.setTheme", { value: dark ? "dark" : "light" }).catch(() => {});
+  setOpacity(savedOpacity(saved(`opacity:${name}`)) ?? glassOpacity(background, foreground));
+}
+
+function setOpacity(percent: number): void {
+  opacity = percent;
+  document.documentElement.style.setProperty("--glass", `${percent}%`);
   showLooks();
 }
 
@@ -558,39 +569,54 @@ function buildLooks(): void {
     const button = element("button", "theme") as HTMLButtonElement;
     button.type = "button";
     button.dataset.theme = name;
-    const swatch = element("span", "swatch");
-    swatch.style.background = theme.background!;
-    for (const color of [theme.red, theme.green, theme.blue]) {
-      const dot = element("b");
-      dot.style.background = color!;
-      swatch.append(dot);
+    const sample = element("span", "sample");
+    sample.style.background = theme.background!;
+    // Three lines of a terminal: colour and width of each word.
+    const lines: [string, number][][] = [
+      [[theme.green!, 10], [theme.blue!, 26]],
+      [[theme.foreground!, 38], [theme.yellow!, 16]],
+      [[theme.magenta!, 18], [theme.foreground!, 24]],
+    ];
+    for (const words of lines) {
+      const line = element("span");
+      for (const [color, width] of words) {
+        const word = element("b");
+        word.style.background = color;
+        word.style.width = `${width}px`;
+        line.append(word);
+      }
+      sample.append(line);
     }
-    button.append(swatch, label);
+    button.append(sample, label);
     button.onclick = () => applyTheme(name);
-    $("looks").append(button);
+    $("themes").append(button);
   }
-  const size = element("div", "size");
-  const less = element("button", "icon", "−") as HTMLButtonElement;
-  const more = element("button", "icon", "+") as HTMLButtonElement;
-  less.type = more.type = "button";
-  less.setAttribute("aria-label", "Smaller text");
-  more.setAttribute("aria-label", "Bigger text");
-  less.onclick = () => zoom(fontSize - 1);
-  more.onclick = () => zoom(fontSize + 1);
-  size.append(element("span", "", "Text size"), less, element("output"), more);
-  $("looks").append(size);
+  $("less").onclick = () => zoom(fontSize - 1);
+  $("more").onclick = () => zoom(fontSize + 1);
+  $("opacity").oninput = () => {
+    const percent = $<HTMLInputElement>("opacity").valueAsNumber;
+    save(`opacity:${themeName}`, String(percent));
+    setOpacity(percent);
+  };
 }
 
 function showLooks(): void {
-  for (const button of $("looks").querySelectorAll<HTMLElement>(".theme")) {
+  for (const button of $("themes").querySelectorAll<HTMLElement>(".theme")) {
     button.setAttribute("aria-pressed", String(button.dataset.theme === themeName));
   }
-  $("looks").querySelector("output")!.textContent = String(fontSize);
+  $<HTMLInputElement>("opacity").value = String(opacity);
+  $("opacity").setAttribute("aria-valuetext", `${opacity}%`);
+  $("opaque").textContent = `${opacity}%`;
+  $("points").textContent = String(fontSize);
 }
 
 function openLooks(open: boolean): void {
+  if ($("looks").hidden === !open) return;
+  const focused = $("looks").contains(document.activeElement);
   $("looks").hidden = !open;
   $("look").setAttribute("aria-expanded", String(open));
+  if (open) $("themes").querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
+  else if (focused) current?.active.surface.focus();
 }
 
 // ---------------------------------------------------------------- actions
@@ -617,6 +643,10 @@ async function run(action: string): Promise<void> {
     // As in browsers: 9 is the last tab.
     const to = n === 9 ? tabs[tabs.length - 1] : tabs[n - 1];
     if (to) select(to);
+    return;
+  }
+  if (action === "settings") {
+    openLooks($("looks").hidden);
     return;
   }
   if (action === "new-tab") {
@@ -683,7 +713,6 @@ document.addEventListener("keydown", (e) => {
   const pane = current?.active;
   if (e.key === "Escape" && !$("looks").hidden) {
     openLooks(false);
-    pane?.surface.focus();
     e.preventDefault();
     e.stopPropagation();
     return;
@@ -750,8 +779,11 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("focus", () => {
   current?.button.removeAttribute("data-bell");
-  if ($("find").hidden) current?.active.surface.focus();
+  document.body.classList.remove("behind");
+  if ($("find").hidden && $("looks").hidden) current?.active.surface.focus();
 });
+
+window.addEventListener("blur", () => document.body.classList.add("behind"));
 
 $("add").onclick = () => void run("new-tab").catch(problem);
 $("look").onclick = () => openLooks($("looks").hidden);
@@ -787,6 +819,7 @@ new Tab("");
   state: () => ({
     theme: themeName,
     fontSize,
+    opacity,
     tabs: tabs.map((tab) => ({ label: tab.label(), active: tab === current, panes: tab.panes.map((p) => p.id), activePane: tab.active.id })),
     viewport: current?.active.surface.getViewportState(),
     lines: current?.active.surface.getVisibleLines(),

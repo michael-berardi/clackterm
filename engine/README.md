@@ -19,3 +19,14 @@ if term.has_ready_frame() {
 - **Not there.** Images (sixel, kitty), underline colors, left and right margins, and Kitty keyboard flags other than the first.
 
 `clack test` runs the tests, `clack bench` the benchmark.
+
+`bench/` measures throughput on files of 32 MiB, beside `@xterm/headless` with its default settings:
+
+```sh
+cd bench && mkdir -p data
+clack build --release -o clackterm_bench .
+./clackterm_bench gen data
+./clackterm_bench feed data        # bytes read per second
+./clackterm_bench frames           # CTRM frames made per second, in bytes
+npm install --no-save @xterm/headless@6.0.0 && node xterm.mjs data
+```

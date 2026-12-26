@@ -1,6 +1,6 @@
 [app]
 name = "ClackTerm"
-version = "0.1.0"
+version = "0.2.0"
 web = "web/dist"
 
 [window]
@@ -10,8 +10,9 @@ height = 620
 min_width = 420
 min_height = 240
 title_bar = "overlay"
-traffic_light_position = [14, 24]
-vibrancy = "sidebar"
+traffic_light_position = [16, 30]
+vibrancy = "hudWindow"
+vibrancy_state = "active"
 file_drops = true
 
 [security]
@@ -30,6 +31,7 @@ clack_sources = ["native/host.cl"]
 [menu]
 window_close = false
 items = [
+  "App|settings|Settings…|CmdOrCtrl+,",
   "File|new-tab|New Tab|CmdOrCtrl+T",
   "File|split-right|Split Right|CmdOrCtrl+D",
   "File|split-down|Split Down|CmdOrCtrl+Shift+D",

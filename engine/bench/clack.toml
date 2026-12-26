@@ -1,0 +1,8 @@
+[package]
+name = "clackterm_bench"
+version = "0.1.0"
+description = "Throughput of the ClackTerm engine on files that xterm.mjs reads too."
+entry = "src/main.clack"
+
+[dependencies]
+clackterm = { path = ".." }

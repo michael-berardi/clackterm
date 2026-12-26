@@ -48,7 +48,7 @@ impl Terminal {
 
     fn line_feed(&mut self) {
         self.index();
-        self.screen[self.cur.row].wrapped = false;
+        self.screen.at_mut(self.cur.row).wrapped = false;
     }
 
     fn tab_forward(&mut self, n: usize) {
@@ -122,7 +122,7 @@ impl Terminal {
         self.cur.col = 0;
         self.cur.wrap_next = false;
         for r in 0..self.rows {
-            self.screen[r].clear(Cell {
+            self.screen.at_mut(r).clear(Cell {
                 ch: 0x45,..BLANK
             });
             self.mark(r);
@@ -340,13 +340,13 @@ impl Terminal {
         self.cur.row = std::cmp::min(self.cur.row + n, most);
     }
 
-    fn to_col(&mut self, col: usize) {
+    pub (crate) fn to_col(&mut self, col: usize) {
         self.cur.wrap_next = false;
         self.cur.col = std::cmp::min(col, self.cols - 1);
     }
 
     /// Counted from the top of the region in origin mode.
-    fn to_row(&mut self, row: usize) {
+    pub (crate) fn to_row(&mut self, row: usize) {
         self.cur.wrap_next = false;
         self.cur.row = if self.modes.origin {
             std::cmp::min(self.top + row, self.bottom)
@@ -662,10 +662,28 @@ fn direct(r: u32, g: u32, b: u32) -> Option<u32> {
 }
 
 /// SGR: the pen after the parameters in `p`.
-fn styled(pen: Cell, p: &Parser) -> Cell {
+pub (crate) fn styled(pen: Cell, p: &Parser) -> Cell {
     let mut pen = pen;
-    if p.param_count() == 0 {
+    let count = p.param_count();
+    if count == 0 {
         return plain(pen);
+    }
+    // One color of 256 or of 16 million, as most programs write it.
+    let what = p.param(0);
+    if (what == 38 || what == 48) && !p.has_subs() && (count == 3 && p.param(1) == 5 || count == 5 && p.param(1) == 2) {
+        let color = if count == 3 {
+            indexed(p.param(2))
+        } else {
+            direct(p.param(2), p.param(3), p.param(4))
+        };
+        if let Some(v) = color {
+            if what == 38 {
+                pen.fg = v;
+            } else {
+                pen.bg = v;
+            }
+        }
+        return pen;
     }
     let mut i: usize = 0;
     while i < p.param_count() {

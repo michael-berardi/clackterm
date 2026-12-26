@@ -1,0 +1,184 @@
+// Engine benchmark. `gen DIR` writes the inputs, `feed DIR RUNS` reads them into new terminals, `frames RUNS` times
+// CTRM frames, `dump DIR` writes frames for the page's benchmark in web/tests/bench. xterm.mjs reads the same files with @xterm/headless.
+
+use clackterm::Terminal;
+use std::time::Instant;
+
+const SIZE: usize = 32 * 1024 * 1024;
+const PART: usize = 64 * 1024;
+const COLS: usize = 120;
+const ROWS: usize = 40;
+
+const NAMES: [&str; 4] = ["plain", "mixed", "dense", "wide"];
+
+const WORDS: [&str; 16] = ["the", "terminal", "reads", "every", "line", "of", "output", "and", "keeps", "it", "in", "history",
+"while", "programs", "write", "more"];
+
+fn words(from: usize, count: usize) -> String {
+    let mut s = String::new();
+    for k in 0..count {
+        if k > 0 {
+            s.push(' ');
+        }
+        s.push_str(WORDS[(from * 7 + k * 5 + k * k) % 16]);
+    }
+    s
+}
+
+fn plain(i: usize, s: &mut String) {
+    s.push_str(&format!("{:>7} {}\r\n", i, words(i, 6 + i % 11)));
+}
+
+fn mixed(i: usize, s: &mut String) {
+    s.push_str(&format!("\x1b[32m   Compiling\x1b[0m package-{} v1.{}.0 (/work/project/crates/package-{})\r\n", i, i % 10, i));
+    s.push_str(&format!("-rw-r--r--  1 user  staff  \x1b[1;34m{:>8}\x1b[0m Dec 26 03:30 \x1b[38;5;{}mfile-{}.txt\x1b[m\r\n", i * 37, i % 256, i));
+    s.push_str(&format!("\x1b[38;2;{};120;200m│\x1b[39m some text in a box ─── \x1b[48;5;236m padded \x1b[49m\x1b[K\r\n", i % 256));
+    s.push_str(&words(i, 14));
+    s.push_str("\r\n");
+}
+
+fn dense(i: usize, s: &mut String) {
+    let r = i % ROWS + 1;
+    for c in 0..COLS {
+        s.push_str(&format!("\x1b[{};{}H\x1b[38;2;{};{};{}m\x1b[48;5;{}m{}", r, c + 1, (i + c) % 256, (i * 3 + c) % 256, (c * 5) % 256,
+        (i + c * 7) % 256, (b'!' + ((i + c) % 94) as u8) as char));
+    }
+}
+
+fn wide(i: usize, s: &mut String) {
+    let texts = ["終端機讀取程式輸出的每一行並保留在歷史記錄中", "ターミナルはプログラムの出力をすべて読み取ります", "터미널은 프로그램의 출력을 모두 읽고 기록합니다",
+    "┌──────────┬──────────┐│ ▀▄█▌▐░▒▓ │ ▁▂▃▄▅▆▇█ │└──────────┴──────────┘"];
+    for k in 0..2 {
+        s.push_str(texts[(i + k) % 4]);
+    }
+    s.push_str("\r\n");
+}
+
+fn input(name: &str, size: usize) -> Vec<u8> {
+    let mut s = String::with_capacity(size + 65536);
+    let mut i: usize = 0;
+    while s.len() < size {
+        match name {
+            "plain" => plain(i, &mut s),
+            "mixed" => mixed(i, &mut s),
+            "dense" => dense(i, &mut s),
+            _ => wide(i, &mut s),
+        }
+        i += 1;
+    }
+    let mut b = s.into_bytes();
+    b.truncate(size);
+    b
+}
+
+fn report(name: &str, bytes: usize, times: &mut Vec<f64>) {
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mb = bytes as f64 / 1e6;
+    let n = times.len();
+    println!("{:<14} median {:>8.1} MB/s  (min {:.1}, max {:.1})", name, mb / times[n / 2], mb / times[n - 1], mb / times[0]);
+}
+
+fn feed(dir: &str, runs: usize) {
+    for name in NAMES {
+        let data = std::fs::read(&format!("{}/{}.bin", dir, name)).unwrap();
+        let mut times: Vec<f64> = Vec::new();
+        for _ in 0..runs {
+            let start = Instant::now();
+            let mut t = Terminal::new(COLS, ROWS, 10000);
+            let mut at: usize = 0;
+            while at < data.len() {
+                let end = std::cmp::min(at + PART, data.len());
+                t.feed(&data[at..end]);
+                at = end;
+            }
+            times.push(start.elapsed().as_secs_f64());
+            std::hint::black_box(t.scrollback_len());
+        }
+        report(name, data.len(), &mut times);
+    }
+}
+
+/// Two pictures of the same kind take turns, so that every row is another one each time. Only `encode_frame` is timed.
+fn frames(runs: usize) {
+    for name in NAMES {
+        let data = input(name, 256 * 1024);
+        let half = data.len() / 2;
+        let mut a: Vec<u8> = b"\x1b[H".to_vec();
+        a.extend_from_slice(&data[..half]);
+        let mut b: Vec<u8> = b"\x1b[H".to_vec();
+        b.extend_from_slice(&data[half..]);
+        let mut changed: Vec<f64> = Vec::new();
+        let mut whole: Vec<f64> = Vec::new();
+        let mut changed_bytes: usize = 0;
+        let mut whole_bytes: usize = 0;
+        for _ in 0..runs {
+            let mut t = Terminal::new(COLS, ROWS, 0);
+            let mut spent = 0.0;
+            changed_bytes = 0;
+            for k in 0..200 {
+                t.feed(if k % 2 == 0 {
+                    &a
+                } else {
+                    &b
+                });
+                let start = Instant::now();
+                let f = t.encode_frame("pane-1", false);
+                spent += start.elapsed().as_secs_f64();
+                changed_bytes += std::hint::black_box(f).len();
+            }
+            changed.push(spent);
+            whole_bytes = 0;
+            let start = Instant::now();
+            for _ in 0..2000 {
+                whole_bytes += std::hint::black_box(t.encode_frame("pane-1", true)).len();
+            }
+            whole.push(start.elapsed().as_secs_f64());
+        }
+        report(&format!("{} changed", name), changed_bytes, &mut changed);
+        report(&format!("{} whole", name), whole_bytes, &mut whole);
+    }
+}
+
+/// 24 whole frames of every kind, each with its length in 4 bytes before it.
+fn dump(dir: &str) {
+    for name in NAMES {
+        let data = input(name, 24 * 16384);
+        let mut t = Terminal::new(COLS, ROWS, 1000);
+        let mut out: Vec<u8> = Vec::new();
+        for part in data.chunks(16384) {
+            t.feed(part);
+            let f = t.encode_frame("pane-1", true);
+            out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            out.extend_from_slice(&f);
+        }
+        std::fs::write(&format!("{}/{}.ctrm", dir, name), &out).unwrap();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let what = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        String::new()
+    };
+    let count = |i: usize| if args.len() > i {
+        args[i].parse::<usize>().unwrap()
+    } else {
+        11
+    };
+    if what == "gen" {
+        for name in NAMES {
+            std::fs::write(&format!("{}/{}.bin", args[2], name), &input(name, SIZE)).unwrap();
+        }
+    } else if what == "feed" {
+        feed(&args[2], count(3));
+    } else if what == "dump" {
+        dump(&args[2]);
+    } else if what == "frames" {
+        frames(count(2));
+    } else {
+        eprintln!("usage: clackterm_bench gen DIR | feed DIR [RUNS] | frames [RUNS] | dump DIR");
+        std::process::exit(2);
+    }
+}

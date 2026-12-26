@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+### Bug fixes
+- **Synchronized output & flicker elimination:** drain immediately-available PTY chunks before painting so multi-kilobyte frames do not split across macOS PTY reads; wake the painter immediately on `CSI ? 2026 l` instead of waiting up to 10 ms; defer `term.snapshot` full frames until an active synchronized update completes; raise the DEC 2026 safety timeout from 150 ms to 500 ms; skip empty Canvas2D repaints once a frame is painted.
+
 ## 0.2.0
 
 A major performance release paired with a macOS Liquid Glass desktop redesign and standalone `.dmg` installer.

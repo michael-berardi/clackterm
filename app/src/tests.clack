@@ -113,7 +113,7 @@ fn reading_position_holds_until_snapped() {
 fn a_synchronized_picture_is_whole() {
     let (hub, seen) = hub();
     // Drive the three phases with `read` instead of spawning `/bin/sleep`, whose
-    // process-launch latency plus macOS timer coalescing can exceed SYNC_LIMIT_MS (150 ms).
+    // process-launch latency plus macOS timer coalescing can exceed SYNC_LIMIT_MS (500 ms).
     let s = run(&hub, "stty -echo; printf 'before'; read x; printf '\\033[?2026h\\033[2J'; read x; printf '\\033[Hafter\\033[?2026l'; read x");
     until("before painted", || seen.frames.lock().unwrap().iter().any(|f| String::from_utf8_lossy(f).contains("before")));
     s.send(b"\r".to_vec());
@@ -140,6 +140,42 @@ fn a_synchronized_picture_is_whole() {
         }
     }
     assert!(saw_after, "after was never painted");
+    hub.shutdown();
+}
+
+#[test]
+fn a_snapshot_waits_for_the_synchronized_picture() {
+    let (hub, seen) = hub();
+    let s = run(&hub, "stty -echo; printf 'before'; read x; printf '\\033[?2026h\\033[2J'; read x; printf '\\033[Hafter\\033[?2026l'; read x");
+    until("before painted", || seen.frames.lock().unwrap().iter().any(|f| String::from_utf8_lossy(f).contains("before")));
+    s.send(b"\r".to_vec());
+    until("sync active", || s.term.lock().unwrap().sync_active());
+    let painted = seen.frames.lock().unwrap().len();
+    handle(&hub, "term.snapshot", &format!("{{\"id\":\"{}\"}}", s.id)).unwrap();
+    std::time::sleep_ms(40);
+    assert!(s.term.lock().unwrap().sync_active());
+    assert_eq!(seen.frames.lock().unwrap().len(), painted);
+    s.send(b"\r".to_vec());
+    until("after painted", || seen.frames.lock().unwrap().len() > painted);
+    let frames = seen.frames.lock().unwrap();
+    for f in frames.iter().skip(painted) {
+        assert!(String::from_utf8_lossy(f).contains("after"), "a stale or erased snapshot");
+    }
+    hub.shutdown();
+}
+
+#[test]
+fn a_large_synchronized_picture_is_whole() {
+    let (hub, seen) = hub();
+    let s = run(&hub, "stty -echo; printf 'before'; read x; awk 'BEGIN { printf \"\\033[?2026h\\033[2J\"; for (i = 0; i < 1000; i++) printf \"\\033[Hpayload row %04d\", i; printf \"\\033[2J\\033[Hfinished\\033[?2026l\" }'; read x");
+    until("before painted", || seen.frames.lock().unwrap().iter().any(|f| String::from_utf8_lossy(f).contains("before")));
+    let painted = seen.frames.lock().unwrap().len();
+    s.send(b"\r".to_vec());
+    until("finished painted", || seen.frames.lock().unwrap().iter().any(|f| String::from_utf8_lossy(f).contains("finished")));
+    let frames = seen.frames.lock().unwrap();
+    for f in frames.iter().skip(painted) {
+        assert!(String::from_utf8_lossy(f).contains("finished"), "an erased or half drawn frame");
+    }
     hub.shutdown();
 }
 

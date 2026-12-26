@@ -705,6 +705,10 @@ export class ClackTermSurface {
     for (let row = 0; row < this.rows.length; row++) {
       if (this.dirty[row] && row * ch < canvas.height) list.push(row);
     }
+    if (list.length === 0 && this.frame) {
+      this.dirty.fill(0);
+      return;
+    }
     if (!this.dirty.includes(0)) this.fillBackground(0, 0, canvas.width, canvas.height);
     else for (const row of list) this.fillBackground(0, row * ch, canvas.width, ch);
     this.dirty.fill(0);

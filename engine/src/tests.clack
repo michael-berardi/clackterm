@@ -554,7 +554,7 @@ fn sync_ends_by_itself() {
     full(&mut t);
     feed(&mut t, "\x1b[?2026hstuck");
     assert!(!t.has_ready_frame());
-    t.sync_since -= 151 * 1_000_000;
+    t.sync_since -= (crate::terminal::SYNC_LIMIT_MS + 1) * 1_000_000;
     assert!(t.has_ready_frame() && !t.sync_active());
     let f = delta(&mut t);
     assert_eq!((shown(&f, 0), f.extra), ("stuck".to_string(), SYNC_FLUSH));

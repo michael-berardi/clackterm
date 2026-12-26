@@ -17,6 +17,8 @@ extern "C" {
 }
 
 const READ_SIZE: i64 = 65536;
+/// The most that one feed takes from what is ready to be read.
+const MAX_DRAIN: usize = 262144;
 const SIGHUP: i64 = 1;
 const SIGCONT: i64 = 19;
 
@@ -32,6 +34,10 @@ pub struct Session {
     pub pending: AtomicBool,
     /// The next frame has every row.
     pub full: AtomicBool,
+    /// The painter waits for a synchronized picture to be finished.
+    pub sync_wait: AtomicBool,
+    /// When the painter looks at it again.
+    pub sync_poll_ns: AtomicI64,
     pub visible: AtomicBool,
     /// Nobody looks at it any more: no events.
     pub closing: AtomicBool,
@@ -92,6 +98,8 @@ impl Session {
             input: Mutex::new(Some(tx)),
             pending: AtomicBool::new(true),
             full: AtomicBool::new(true),
+            sync_wait: AtomicBool::new(false),
+            sync_poll_ns: AtomicI64::new(0),
             visible: AtomicBool::new(true),
             closing: AtomicBool::new(false),
             ended: AtomicBool::new(false),
@@ -120,11 +128,21 @@ impl Session {
     // Blocks in the kernel until there is output: a quiet terminal costs no processor time.
     fn read_all(&self, hub: &Hub) {
         let mut buffer: Vec<u8> = Vec::new();
+        let mut more: Vec<u8> = Vec::new();
         loop {
             buffer.clear();
             let n = pty::read_raw(self.fd, READ_SIZE, -1, &mut buffer);
             if n <= 0 {
                 return;
+            }
+            // macOS hands out a few kilobytes at a time: what is already there belongs to the same picture.
+            while buffer.len() < MAX_DRAIN {
+                more.clear();
+                let m = pty::read_raw(self.fd, READ_SIZE, 0, &mut more);
+                if m <= 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&more);
             }
             if self.closing.load(Ordering::Relaxed) {
                 continue;
@@ -136,7 +154,11 @@ impl Session {
             if let Some(text) = result.clipboard_set {
                 hub.clipboard(&self.id, &text);
             }
-            if result.dirty {
+            if !result.sync_active && self.sync_wait.swap(false, Ordering::SeqCst) {
+                // The picture that the painter waits for is finished.
+                hub.wants_paint(self);
+                hub.wake();
+            } else if result.dirty {
                 hub.wants_paint(self);
             }
         }
@@ -184,6 +206,7 @@ impl Session {
             (term.cols(), term.rows())
         };
         pty::resize(&*self.pty.lock().unwrap(), rows as i64, cols as i64);
+        self.sync_wait.store(false, Ordering::SeqCst);
         self.full.store(true, Ordering::SeqCst);
     }
 

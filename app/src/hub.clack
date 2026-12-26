@@ -207,7 +207,12 @@ impl Hub {
                     HIDDEN_FRAME_NS
                 };
                 let now = std::time::monotonic_ns();
-                let mut left = s.painted_ns.load(Ordering::SeqCst) + pace - now;
+                let mut left = if s.sync_wait.load(Ordering::SeqCst) {
+                    // Another session that wakes the painter must not make it busy with this one.
+                    s.sync_poll_ns.load(Ordering::SeqCst) - now
+                } else {
+                    s.painted_ns.load(Ordering::SeqCst) + pace - now
+                };
                 if left <= 0 {
                     left = self.paint(s, now);
                 }
@@ -244,13 +249,22 @@ impl Hub {
         let mut again = false;
         {
             let mut term = s.term.lock().unwrap();
-            let full = s.full.swap(false, Ordering::SeqCst);
+            let syncing = term.sync_active();
+            // A snapshot that is asked for in the middle of a picture waits for its end.
+            let full = if syncing {
+                false
+            } else {
+                s.full.swap(false, Ordering::SeqCst)
+            };
             if full || term.has_ready_frame() {
                 frame = term.encode_frame(&s.id, full);
             }
-            if term.sync_active() {
+            // Under the lock, so that the reader cannot finish the picture unnoticed in between.
+            if syncing {
                 again = true;
+                s.sync_poll_ns.store(now + SYNC_POLL_NS, Ordering::SeqCst);
             }
+            s.sync_wait.store(syncing, Ordering::SeqCst);
         }
         if !frame.is_empty() {
             s.painted_ns.store(now, Ordering::SeqCst);

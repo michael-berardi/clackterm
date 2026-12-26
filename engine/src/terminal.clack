@@ -24,7 +24,7 @@ macro_rules!eight {
 }
 
 /// How long `CSI ? 2026 h` may hold back frames.
-pub const SYNC_LIMIT_MS: i64 = 150;
+pub const SYNC_LIMIT_MS: i64 = 500;
 /// Tables of links and long characters are swept when they reach this many entries, and then twice what is in use.
 const SWEEP_AT: usize = 1024;
 

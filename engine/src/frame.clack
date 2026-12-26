@@ -1,0 +1,300 @@
+// Frames of the CTRM protocol. The view keeps the packed form of each visible row as of the last finished picture, so
+// that a frame never shows a half-drawn screen and holds only rows that look different.
+
+use crate::cell:: {
+    get_u16, next_run, pack_row, push_u16, push_u32, PACKED_HEAD, RUN_HEAD
+};
+use crate::terminal::Terminal;
+
+pub const MAGIC: [u8; 4] = [0x43, 0x54, 0x52, 0x4d];
+pub const VERSION: u8 = 1;
+pub const HEADER_SIZE: usize = 36;
+
+pub const FULL_SNAPSHOT: u8 = 0x01;
+pub const ALT_SCREEN: u8 = 0x02;
+pub const CURSOR_VISIBLE: u8 = 0x04;
+pub const FOLLOW_BOTTOM: u8 = 0x08;
+pub const BRACKETED_PASTE: u8 = 0x10;
+pub const APP_CURSOR_KEYS: u8 = 0x20;
+pub const FOCUS_EVENTS: u8 = 0x40;
+pub const REVERSE_VIDEO: u8 = 0x80;
+
+pub const HAS_TITLE: usize = 0x01;
+pub const BELL: usize = 0x02;
+pub const SYNC_FLUSH: usize = 0x04;
+pub const KITTY_KEYBOARD: usize = 0x08;
+
+/// The part of the header that depends on the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Head {
+    flags: u8,
+    mouse: u8,
+    cursor_style: u8,
+    cursor_col: usize,
+    cursor_row: usize,
+    scrollback: usize,
+    offset: usize,
+    kitty: bool,
+}
+
+pub struct View {
+    /// Packed rows of the last finished picture.
+    rows: Vec<Vec<u8>>,
+    unsent: Vec<bool>,
+    head: Option<Head>,
+    sent_head: Option<Head>,
+    /// Rows that may differ from `rows`.
+    stale: Vec<bool>,
+    all_stale: bool,
+    touched: bool,
+    scratch: Vec<u8>,
+    seq: u32,
+    pub title: bool,
+    pub bell: bool,
+    pub sync_flush: bool,
+}
+
+impl View {
+    pub fn new(rows: usize) -> View {
+        View {
+            rows: vec![vec![0, 0, 0]; rows],
+            unsent: vec![true; rows],
+            head: None,
+            sent_head: None,
+            stale: vec![false; rows],
+            all_stale: true,
+            touched: true,
+            scratch: Vec::new(),
+            seq: 0,
+            title: false,
+            bell: false,
+            sync_flush: false,
+        }
+    }
+
+    pub fn resize(&mut self, rows: usize) {
+        self.rows = vec![vec![0, 0, 0]; rows];
+        self.unsent = vec![true; rows];
+        self.stale = vec![false; rows];
+        self.touch_all();
+    }
+
+    pub fn touch(&mut self, row: usize) {
+        if row < self.stale.len() {
+            self.stale[row] = true;
+            self.touched = true;
+        }
+    }
+
+    pub fn touch_all(&mut self) {
+        self.all_stale = true;
+        self.touched = true;
+    }
+
+    /// A finished picture waits to be sent.
+    fn is_waiting(&self) -> bool {
+        self.head != self.sent_head || self.unsent.contains(&true)
+    }
+}
+
+impl Terminal {
+    fn head(&self) -> Head {
+        let m = &self.modes;
+        let mut flags: u8 = 0;
+        for (on, bit) in [
+        (self.alt, ALT_SCREEN),
+        (m.cursor_visible, CURSOR_VISIBLE),
+        (self.follow, FOLLOW_BOTTOM),
+        (m.bracketed_paste, BRACKETED_PASTE),
+        (m.app_cursor, APP_CURSOR_KEYS),
+        (m.focus_events, FOCUS_EVENTS),
+        (m.reverse_video, REVERSE_VIDEO),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        let mut mouse = m.mouse_mode;
+        for (on, bit) in [(m.mouse_sgr, 0x10u8), (m.mouse_utf8, 0x20u8), (m.alt_scroll, 0x40u8)] {
+            if on {
+                mouse |= bit;
+            }
+        }
+        let row = self.cur.row + self.offset;
+        Head {
+            flags: flags,
+            mouse: mouse,
+            cursor_style: m.cursor_style,
+            cursor_col: self.cur.col,
+            cursor_row: if row < self.rows {
+                row
+            } else {
+                0xffff
+            },
+            scrollback: self.scrollback_len(),
+            offset: self.offset,
+            kitty: self.keyboard_flags() != 0 || m.modify_other_keys != 0,
+        }
+    }
+
+    /// Takes over what is on the screen now as a finished picture.
+    pub (crate) fn capture(&mut self) {
+        self.view.head = Some(self.head());
+        if !self.view.touched {
+            return;
+        }
+        for v in 0..self.rows {
+            if !self.view.all_stale && !self.view.stale[v] {
+                continue;
+            }
+            self.view.stale[v] = false;
+            if v < self.offset {
+                let at = self.history.len() - self.offset + v;
+                self.view.scratch.clear();
+                self.view.scratch.extend_from_slice(self.history.row(at));
+            } else {
+                let row = &self.screen[v - self.offset];
+                pack_row(&row.cells, row.wrapped, &self.graphemes, &mut self.view.scratch);
+            }
+            if self.view.scratch != self.view.rows[v] {
+                std::mem::swap(&mut self.view.scratch, &mut self.view.rows[v]);
+                self.view.unsent[v] = true;
+            }
+        }
+        self.view.all_stale = false;
+        self.view.touched = false;
+    }
+
+    /// Something changed since the last finished picture.
+    fn is_ahead(&self) -> bool {
+        self.view.touched || self.view.title || self.view.bell || self.view.head != Some(self.head())
+    }
+
+    pub (crate) fn is_dirty(&self) -> bool {
+        self.view.is_waiting() || self.is_ahead()
+    }
+
+    /// There is something to send, and it is not a picture that the program is still drawing (DEC mode 2026).
+    pub fn has_ready_frame(&self) -> bool {
+        self.view.is_waiting() || (self.is_ahead() && !self.sync_active())
+    }
+
+    /// Visible rows that changed since the last frame, finished or not.
+    pub fn dirty_count(&self) -> usize {
+        let mut n: usize = 0;
+        for v in 0..self.rows {
+            if self.view.all_stale || self.view.stale[v] || self.view.unsent[v] {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// One CTRM frame: all rows, or only those that changed.
+    ///
+    /// While the program draws a synchronized picture, the frame shows the picture before it. If that one was sent and
+    /// `full` is false there is nothing to send, and the result is empty: ask `has_ready_frame` first.
+    pub fn encode_frame(&mut self, session_id: &str, full: bool) -> Vec<u8> {
+        self.expire_sync();
+        if !self.modes.sync_output {
+            self.capture();
+        } else if !full && !self.view.is_waiting() {
+            return Vec::new();
+        }
+        let head = match self.view.head {
+            Some(head) => head,
+            None => self.head(),
+        };
+        let session = clipped(session_id);
+        let titled = full || self.view.title;
+        let title = if titled {
+            self.title.as_bytes()
+        } else {
+            b""
+        };
+        let mut extra: usize = 0;
+        if titled {
+            extra |= HAS_TITLE;
+        }
+        if self.view.bell {
+            extra |= BELL;
+        }
+        if self.view.sync_flush {
+            extra |= SYNC_FLUSH;
+        }
+        if head.kitty {
+            extra |= KITTY_KEYBOARD;
+        }
+        self.view.seq = self.view.seq.wrapping_add(1);
+
+        let mut size = HEADER_SIZE + session.len() + title.len();
+        let mut count: usize = 0;
+        for v in 0..self.rows {
+            if full || self.view.unsent[v] {
+                count += 1;
+                size += self.view.rows[v].len() + 2;
+            }
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(size);
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.push(if full {
+            head.flags | FULL_SNAPSHOT
+        } else {
+            head.flags
+        });
+        out.push(head.mouse);
+        out.push(head.cursor_style);
+        push_u16(&mut out, self.cols);
+        push_u16(&mut out, self.rows);
+        push_u16(&mut out, head.cursor_col);
+        push_u16(&mut out, head.cursor_row);
+        push_u32(&mut out, head.scrollback as u32);
+        push_u32(&mut out, head.offset as u32);
+        push_u32(&mut out, self.view.seq);
+        push_u16(&mut out, count);
+        push_u16(&mut out, session.len());
+        push_u16(&mut out, title.len());
+        push_u16(&mut out, extra);
+        out.extend_from_slice(session);
+        out.extend_from_slice(title);
+        for v in 0..self.rows {
+            if full || self.view.unsent[v] {
+                push_row(&mut out, v, &self.view.rows[v]);
+                self.view.unsent[v] = false;
+            }
+        }
+        self.view.sent_head = self.view.head;
+        self.view.title = false;
+        self.view.bell = false;
+        self.view.sync_flush = false;
+        out
+    }
+}
+
+/// The id as bytes: whole characters that fit the length field.
+fn clipped(session_id: &str) -> &[u8] {
+    let b = session_id.as_bytes();
+    let mut end = std::cmp::min(b.len(), 65535);
+    while end < b.len() && end > 0 && b[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    & b[..end]
+}
+
+fn push_row(out: &mut Vec<u8>, index: usize, row: &[u8]) {
+    let runs = get_u16(row, 1);
+    push_u16(out, index);
+    out.push(if runs == 0 {
+        row[0] | 2
+    } else {
+        row[0]
+    });
+    push_u16(out, runs);
+    let mut at = PACKED_HEAD;
+    while at < row.len() {
+        let end = at + RUN_HEAD + get_u16(row, at + 14);
+        out.extend_from_slice(&row[at..end]);
+        at = next_run(row, at);
+    }
+}

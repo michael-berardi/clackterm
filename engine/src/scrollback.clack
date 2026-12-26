@@ -1,0 +1,113 @@
+// History as a ring of packed rows. When it is full, a new row reuses the memory of the oldest.
+
+use crate::cell:: {
+    pack_row, Cell, Graphemes
+};
+
+pub struct Scrollback {
+    rows: Vec<Vec<u8>>,
+    /// Index of the oldest row once the ring is full.
+    head: usize,
+    limit: usize,
+    scratch: Vec<u8>,
+}
+
+impl Scrollback {
+    pub fn new(limit: usize) -> Scrollback {
+        Scrollback {
+            rows: Vec::new(), head: 0, limit: limit, scratch: Vec::new()
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.rows.len() >= self.limit
+    }
+
+    pub fn clear(&mut self) {
+        self.rows = Vec::new();
+        self.head = 0;
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        let at = self.head + i;
+        if at >= self.rows.len() {
+            at - self.rows.len()
+        } else {
+            at
+        }
+    }
+
+    /// Row `i`, 0 being the oldest.
+    pub fn row(&self, i: usize) -> &Vec<u8> {
+        &self.rows[self.slot(i)]
+    }
+
+    pub fn row_mut(&mut self, i: usize) -> &mut Vec<u8> {
+        let at = self.slot(i);
+        &mut self.rows[at]
+    }
+
+    fn advance(&mut self) -> usize {
+        let at = self.head;
+        self.head = if at + 1 >= self.rows.len() {
+            0
+        } else {
+            at + 1
+        };
+        at
+    }
+
+    /// True if the oldest row had to go.
+    pub fn push(&mut self, cells: &[Cell], wrapped: bool, graphemes: &Graphemes) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        if self.rows.len() < self.limit {
+            pack_row(cells, wrapped, graphemes, &mut self.scratch);
+            self.rows.push(self.scratch.clone());
+            return false;
+        }
+        let at = self.advance();
+        pack_row(cells, wrapped, graphemes, &mut self.rows[at]);
+        true
+    }
+
+    pub fn push_packed(&mut self, row: Vec<u8>) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        if self.rows.len() < self.limit {
+            self.rows.push(row);
+            return false;
+        }
+        let at = self.advance();
+        self.rows[at] = row;
+        true
+    }
+
+    /// Takes the newest row out.
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        if self.head > 0 {
+            self.rows.rotate_left(self.head);
+            self.head = 0;
+        }
+        self.rows.pop()
+    }
+
+    /// All rows, oldest first. The history is empty afterwards.
+    pub fn take(&mut self) -> Vec<Vec<u8>> {
+        if self.head > 0 {
+            self.rows.rotate_left(self.head);
+            self.head = 0;
+        }
+        std::mem::take(&mut self.rows)
+    }
+}

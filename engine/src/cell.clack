@@ -1,0 +1,485 @@
+// Cells, rows, and the byte form of a row that scrollback and CTRM frames share.
+
+pub use crate::width:: {
+    is_combining, is_ignorable, wcwidth
+};
+use std::collections::HashMap;
+
+/// A color as programs name it. Packed: tag in the high byte, as in the CTRM protocol.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Color {
+    Default,
+    Palette(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl Color {
+    pub fn pack(self) -> u32 {
+        match self {
+            Color::Default => 0,
+            Color::Palette(n) => palette(n as u32),
+            Color::Rgb(r, g, b) => rgb(r as u32, g as u32, b as u32),
+        }
+    }
+
+    pub fn unpack(v: u32) -> Color {
+        match v >> 24 {
+            1 => Color::Palette((v & 0xff) as u8),
+            2 => Color::Rgb(((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8),
+            _ => Color::Default,
+        }
+    }
+}
+
+pub fn palette(n: u32) -> u32 {
+    0x0100_0000 | (n & 0xff)
+}
+
+pub fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    0x0200_0000 | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)
+}
+
+/// Attribute bits, the same as in the CTRM protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Attrs {
+    pub bits: u16,
+}
+
+impl Attrs {
+    pub const BOLD: u16 = 0x0001;
+    pub const DIM: u16 = 0x0002;
+    pub const ITALIC: u16 = 0x0004;
+    pub const UNDERLINE: u16 = 0x0008;
+    pub const BLINK: u16 = 0x0010;
+    pub const INVERSE: u16 = 0x0020;
+    pub const HIDDEN: u16 = 0x0040;
+    pub const STRIKETHROUGH: u16 = 0x0080;
+    pub const DOUBLE_UNDERLINE: u16 = 0x0100;
+    pub const CURLY_UNDERLINE: u16 = 0x0200;
+    pub const HAS_HYPERLINK: u16 = 0x0400;
+
+    pub fn has(self, bit: u16) -> bool {
+        self.bits & bit != 0
+    }
+}
+
+pub const ANY_UNDERLINE: u16 = 0x0308;
+/// Attributes that show on a space.
+const SHOWS_ON_SPACE: u16 = 0x07a8;
+/// Bits that go on the wire. The two above them are ours: the halves of a wide character.
+const WIRE: u16 = 0x07ff;
+const WIDE: u16 = 0x0800;
+const SPACER: u16 = 0x1000;
+
+/// `ch` with this bit is an index into `Graphemes`.
+const CLUSTER: u32 = 0x8000_0000;
+const CLUSTER_MAX_BYTES: usize = 64;
+
+/// One column: 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cell {
+    pub ch: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub attrs: u16,
+    pub link: u16,
+}
+
+pub const BLANK: Cell = Cell {
+    ch: 32, fg: 0, bg: 0, attrs: 0, link: 0
+};
+
+impl Cell {
+    /// An erased cell: it keeps the background color, as xterm does.
+    pub fn erased(bg: u32) -> Cell {
+        Cell {
+            ch: 32, fg: 0, bg: bg, attrs: 0, link: 0
+        }
+    }
+
+    pub fn is_wide(&self) -> bool {
+        self.attrs & WIDE != 0
+    }
+
+    pub fn is_spacer(&self) -> bool {
+        self.attrs & SPACER != 0
+    }
+
+    pub fn is_cluster(&self) -> bool {
+        self.ch & CLUSTER != 0
+    }
+
+    /// Its number in `Graphemes`, if `is_cluster`.
+    pub fn cluster(&self) -> usize {
+        (self.ch & !CLUSTER) as usize
+    }
+
+    pub fn width(&self) -> usize {
+        if self.is_wide() {
+            2
+        } else if self.is_spacer() {
+            0
+        } else {
+            1
+        }
+    }
+
+    pub fn as_wide(self) -> Cell {
+        Cell {
+            attrs: self.attrs | WIDE,..self
+        }
+    }
+
+    pub fn as_spacer(self) -> Cell {
+        Cell {
+            ch: 32, attrs: self.attrs | SPACER,..self
+        }
+    }
+
+    pub fn foreground(&self) -> Color {
+        Color::unpack(self.fg)
+    }
+
+    pub fn background(&self) -> Color {
+        Color::unpack(self.bg)
+    }
+
+    pub fn style(&self) -> Attrs {
+        Attrs {
+            bits: self.attrs & WIRE
+        }
+    }
+
+    /// Nothing would be drawn for it.
+    pub fn is_blank(&self) -> bool {
+        self.ch == 32 && self.bg == 0 && self.attrs & (SHOWS_ON_SPACE | WIDE | SPACER) == 0
+    }
+}
+
+pub struct Row {
+    pub cells: Vec<Cell>,
+    /// Goes on from the row before it.
+    pub wrapped: bool,
+}
+
+impl Row {
+    pub fn new(cols: usize) -> Row {
+        Row {
+            cells: vec![BLANK; cols], wrapped: false
+        }
+    }
+
+    pub fn clear(&mut self, with: Cell) {
+        self.cells.fill(with);
+        self.wrapped = false;
+    }
+
+    /// Columns up to the last one that shows something.
+    pub fn used(&self) -> usize {
+        used(&self.cells)
+    }
+}
+
+pub fn used(cells: &[Cell]) -> usize {
+    let mut n = cells.len();
+    while n > 0 && cells[n - 1].is_blank() {
+        n -= 1;
+    }
+    n
+}
+
+/// Characters of more than one code point, each kept once.
+pub struct Graphemes {
+    texts: Vec<String>,
+    index: HashMap<String, u32>,
+    spare: Vec<u32>,
+}
+
+impl Graphemes {
+    pub fn new() -> Graphemes {
+        Graphemes {
+            texts: Vec::new(), index: HashMap::new(), spare: Vec::new()
+        }
+    }
+
+    /// Texts in use.
+    pub fn len(&self) -> usize {
+        self.texts.len() - self.spare.len()
+    }
+
+    /// Numbers given out so far.
+    pub fn capacity(&self) -> usize {
+        self.texts.len()
+    }
+
+    pub fn free(&mut self, unused: &[bool]) {
+        for n in 0..self.texts.len() {
+            if unused[n] && !self.texts[n].is_empty() {
+                let text = std::mem::take(&mut self.texts[n]);
+                self.index.remove(&text);
+                self.spare.push(n as u32);
+            }
+        }
+    }
+
+    pub fn text(&self, ch: u32) -> &str {
+        &self.texts[(ch & !CLUSTER) as usize]
+    }
+
+    pub fn intern(&mut self, text: &str) -> u32 {
+        if let Some(n) = self.index.get(text) {
+            return *n | CLUSTER;
+        }
+        let n = match self.spare.pop() {
+            Some(n) => {
+                self.texts[n as usize] = text.to_string();
+                n
+            }
+            None => {
+                self.texts.push(text.to_string());
+                (self.texts.len() - 1) as u32
+            }
+        };
+        self.index.insert(text.to_string(), n);
+        n | CLUSTER
+    }
+
+    /// `ch` with one more code point. A character that is already very long stays as it is.
+    pub fn extend(&mut self, ch: u32, more: u32) -> u32 {
+        let mut text = String::new();
+        self.push_text(ch, &mut text);
+        if text.len() >= CLUSTER_MAX_BYTES {
+            return ch;
+        }
+        text.push(to_char(more));
+        self.intern(&text)
+    }
+
+    pub fn push_text(&self, ch: u32, out: &mut String) {
+        if ch & CLUSTER != 0 {
+            out.push_str(self.text(ch));
+        } else {
+            out.push(to_char(ch));
+        }
+    }
+}
+
+pub fn to_char(cp: u32) -> char {
+    match char::from_u32(cp) {
+        Some(c) => c,
+        None => '\u{fffd}',
+    }
+}
+
+pub fn push_u16(out: &mut Vec<u8>, v: usize) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+}
+
+pub fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push((v >> 24) as u8);
+}
+
+fn set_u16(out: &mut Vec<u8>, at: usize, v: usize) {
+    out[at] = (v & 0xff) as u8;
+    out[at + 1] = ((v >> 8) & 0xff) as u8;
+}
+
+pub fn get_u16(b: &[u8], at: usize) -> usize {
+    b[at] as usize | ((b[at + 1] as usize) << 8)
+}
+
+pub fn get_u32(b: &[u8], at: usize) -> u32 {
+    b[at] as u32 | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24)
+}
+
+pub fn push_utf8(out: &mut Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push((0xc0 | (cp >> 6)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+    } else if cp < 0x10000 {
+        out.push((0xe0 | (cp >> 12)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+    } else {
+        out.push((0xf0 | ((cp >> 18) & 7)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3f)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+        out.push((0x80 | (cp & 0x3f)) as u8);
+    }
+}
+
+/// The code point at `at` in valid UTF-8, and its length.
+pub fn utf8_at(b: &[u8], at: usize) -> (u32, usize) {
+    let a = b[at] as u32;
+    if a < 0x80 {
+        (a, 1)
+    } else if a < 0xe0 {
+        (((a & 0x1f) << 6) | (b[at + 1] as u32 & 0x3f), 2)
+    } else if a < 0xf0 {
+        (((a & 0x0f) << 12) | ((b[at + 1] as u32 & 0x3f) << 6) | (b[at + 2] as u32 & 0x3f), 3)
+    } else {
+        (((a & 0x07) << 18) | ((b[at + 1] as u32 & 0x3f) << 12) | ((b[at + 2] as u32 & 0x3f) << 6) | (b[at + 3] as u32 & 0x3f), 4)
+    }
+}
+
+pub const RUN_HEAD: usize = 16;
+pub const PACKED_HEAD: usize = 3;
+const TRAILER: usize = 3;
+
+// A packed row: flags u8 (bit 0 wrapped), run count u16, then the runs of the CTRM protocol, each followed by the u16
+// number of its link and a byte that is 1 if the run is one character of its own (wide, or of several code points). Columns that no run covers are blank.
+pub fn pack_row(cells: &[Cell], wrapped: bool, graphemes: &Graphemes, out: &mut Vec<u8>) {
+    out.clear();
+    out.push(if wrapped {
+        1
+    } else {
+        0
+    });
+    push_u16(out, 0);
+    let end = used(cells);
+    let mut runs: usize = 0;
+    let mut c: usize = 0;
+    while c < end {
+        let first = cells[c];
+        if first.is_blank() {
+            c += 1;
+            continue;
+        }
+        let head = out.len();
+        push_u16(out, c);
+        push_u16(out, 0);
+        push_u32(out, first.fg);
+        push_u32(out, first.bg);
+        push_u16(out, (first.attrs & WIRE) as usize);
+        push_u16(out, 0);
+        let start = c;
+        let mut columns: usize = 1;
+        let alone = first.is_wide() || first.is_cluster();
+        if alone {
+            if first.is_cluster() {
+                out.extend_from_slice(graphemes.text(first.ch).as_bytes());
+            } else {
+                push_utf8(out, first.ch);
+            }
+            columns = first.width();
+            c += columns;
+        } else {
+            // Up to here the run shows something: blanks behind it are left out.
+            let mut shown = out.len();
+            while c < end {
+                let cell = cells[c];
+                if cell.fg != first.fg || cell.bg != first.bg || cell.attrs != first.attrs || cell.link != first.link || cell.is_cluster() {
+                    break;
+                }
+                if cell.ch < 0x80 {
+                    out.push(cell.ch as u8);
+                } else {
+                    push_utf8(out, cell.ch);
+                }
+                c += 1;
+                if !cell.is_blank() {
+                    shown = out.len();
+                    columns = c - start;
+                }
+            }
+            out.truncate(shown);
+        }
+        set_u16(out, head + 2, columns);
+        let text_len = out.len() - head - RUN_HEAD;
+        set_u16(out, head + 14, text_len);
+        push_u16(out, first.link as usize);
+        out.push(if alone {
+            1
+        } else {
+            0
+        });
+        runs += 1;
+    }
+    set_u16(out, 1, runs);
+}
+
+pub fn packed_wrapped(row: &[u8]) -> bool {
+    row[0] & 1 != 0
+}
+
+/// Columns up to the end of the last run.
+pub fn packed_used(row: &[u8]) -> usize {
+    let mut at = PACKED_HEAD;
+    let mut end: usize = 0;
+    while at < row.len() {
+        end = get_u16(row, at) + get_u16(row, at + 2);
+        at = next_run(row, at);
+    }
+    end
+}
+
+pub fn next_run(row: &[u8], at: usize) -> usize {
+    at + RUN_HEAD + get_u16(row, at + 14) + TRAILER
+}
+
+pub fn run_link(row: &[u8], at: usize) -> u16 {
+    get_u16(row, at + RUN_HEAD + get_u16(row, at + 14)) as u16
+}
+
+/// Clears the entry of each link in the row.
+pub fn mark_links(row: &[u8], unused: &mut Vec<bool>) {
+    let mut at = PACKED_HEAD;
+    while at < row.len() {
+        unused[run_link(row, at) as usize] = false;
+        at = next_run(row, at);
+    }
+}
+
+pub fn is_regional(cp: u32) -> bool {
+    cp >= 0x1f1e6 && cp <= 0x1f1ff
+}
+
+/// Adds the cells of a packed row to `cells`, up to its last run.
+pub fn unpack_row(row: &[u8], graphemes: &mut Graphemes, cells: &mut Vec<Cell>) {
+    let base = cells.len();
+    let mut at = PACKED_HEAD;
+    while at < row.len() {
+        let start = base + get_u16(row, at);
+        while cells.len() < start {
+            cells.push(BLANK);
+        }
+        let mut cell = Cell {
+            ch: 32,
+            fg: get_u32(row, at + 4),
+            bg: get_u32(row, at + 8),
+            attrs: get_u16(row, at + 12) as u16,
+            link: run_link(row, at),
+        };
+        let len = get_u16(row, at + 14);
+        let from = at + RUN_HEAD;
+        if row[from + len + 2] == 1 {
+            let (cp, size) = utf8_at(row, from);
+            cell.ch = if size == len {
+                cp
+            } else {
+                graphemes.intern(&String::from_utf8_lossy(&row[from..from + len]))
+            };
+            if get_u16(row, at + 2) == 2 {
+                cells.push(cell.as_wide());
+                cells.push(cell.as_spacer());
+            } else {
+                cells.push(cell);
+            }
+        } else {
+            let mut i = from;
+            while i < from + len {
+                let (cp, size) = utf8_at(row, i);
+                cell.ch = cp;
+                cells.push(cell);
+                i += size;
+            }
+        }
+        at = next_run(row, at);
+    }
+}

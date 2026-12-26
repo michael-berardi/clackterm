@@ -1,0 +1,189 @@
+// What the page may ask for: a command, JSON in, JSON out.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use serde:: {
+    Deserialize, Serialize
+};
+use crate::hub:: {
+    Hub, Theme
+};
+use crate::session::Session;
+
+const MAX_MATCHES: usize = 2000;
+const CTRL_L: u8 = 12;
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Request {
+    id: String,
+    cwd: String,
+    data: String,
+    cols: usize,
+    rows: usize,
+    delta: i64,
+    offset: Option<usize>,
+    visible: bool,
+    query: String,
+    case_sensitive: bool,
+    row: usize,
+    col: usize,
+    start_row: i64,
+    start_col: usize,
+    end_row: i64,
+    end_col: usize,
+    background: Vec<u8>,
+    foreground: Vec<u8>,
+    dark: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Info {
+    id: String,
+    pid: i64,
+    title: String,
+    cwd: String,
+    process: String,
+    cols: usize,
+    rows: usize,
+    scrollback_len: usize,
+    viewport_offset: usize,
+    follow_bottom: bool,
+    alt_screen: bool,
+}
+
+fn info(s: &Session) -> Info {
+    let term = s.term.lock().unwrap();
+    Info {
+        id: s.id.clone(),
+        pid: s.pid,
+        title: term.title().to_string(),
+        cwd: s.cwd(),
+        process: s.process(),
+        cols: term.cols(),
+        rows: term.rows(),
+        scrollback_len: term.scrollback_len(),
+        viewport_offset: term.viewport_offset(),
+        follow_bottom: term.is_follow_bottom(),
+        alt_screen: term.is_alt_screen(),
+    }
+}
+
+fn color(v: &Vec<u8>, name: &str) -> Result<(u8, u8, u8), String> {
+    if v.len() != 3 {
+        return Err(format!("{} is [red, green, blue]", name));
+    }
+    Ok((v[0], v[1], v[2]))
+}
+
+/// `name` is as in the documentation, such as `term.create`.
+pub fn handle(hub: &Arc<Hub>, name: &str, payload: &str) -> Result<String, String> {
+    let payload = if payload == "null" {
+        "{}"
+    } else {
+        payload
+    };
+    let r: Request = serde_json::from_str(payload).map_err(|e| format!("{}: {}", name, e))?;
+    let nothing = "null".to_string();
+    if name == "term.create" {
+        let s = hub.open("", Vec::new(), &r.cwd, r.cols, r.rows)?;
+        return Ok(serde_json::to_string(&info(&s)).unwrap());
+    }
+    if name == "term.list" {
+        let mut all: Vec<Info> = Vec::new();
+        for s in &hub.all() {
+            if !s.closing.load(Ordering::SeqCst) {
+                all.push(info(s));
+            }
+        }
+        return Ok(serde_json::to_string(&all).unwrap());
+    }
+    if name == "term.set_theme" {
+        hub.set_theme(Theme {
+            bg: color(&r.background, "background")?, fg: color(&r.foreground, "foreground")?, dark: r.dark
+        });
+        return Ok(nothing);
+    }
+
+    let s = hub.find(&r.id)?;
+    match name {
+        "term.write" => {
+            s.send(r.data.into_bytes());
+        }
+        "term.resize" => {
+            s.resize(r.cols, r.rows);
+            hub.wants_paint(&s);
+        }
+        "term.scroll" => {
+            {
+                let mut term = s.term.lock().unwrap();
+                if let Some(offset) = r.offset {
+                    term.scroll_to_offset(offset);
+                } else {
+                    term.scroll_viewport(r.delta);
+                }
+            }
+            hub.wants_paint(&s);
+        }
+        "term.snap_bottom" => {
+            s.term.lock().unwrap().snap_to_bottom();
+            hub.wants_paint(&s);
+        }
+        "term.snapshot" => {
+            // As an event like every other frame, so that no older one can arrive after it.
+            s.full.store(true, Ordering::SeqCst);
+            hub.wants_paint(&s);
+        }
+        "term.visible" => {
+            s.visible.store(r.visible, Ordering::SeqCst);
+            if r.visible {
+                s.full.store(true, Ordering::SeqCst);
+                s.painted_ns.store(0, Ordering::SeqCst);
+                s.pending.store(true, Ordering::SeqCst);
+                hub.wake();
+            }
+        }
+        "term.clear" => {
+            let alt = s.term.lock().unwrap().is_alt_screen();
+            if !alt {
+                s.term.lock().unwrap().feed(b"\x1b[3J");
+                hub.wants_paint(&s);
+            }
+            // The program draws its line again, at the top.
+            s.send(vec![CTRL_L]);
+        }
+        "term.close" => {
+            hub.close(&s);
+        }
+        "term.search" => {
+            let (found, above) = {
+                let term = s.term.lock().unwrap();
+                (term.search(&r.query, r.case_sensitive), term.scrollback_len())
+            };
+            let total = found.len();
+            // The newest are kept when there are too many. Lines count from the oldest one of the scrollback.
+            let mut matches: Vec<Vec<i64>> = Vec::new();
+            for m in found.iter().skip(total.saturating_sub(MAX_MATCHES)) {
+                matches.push(vec![m.row + above as i64, m.col as i64, m.end_row + above as i64, m.end_col as i64]);
+            }
+            return Ok(serde_json::json!({ "total": total, "matches": matches }).to_string());
+        }
+        "term.hyperlink_at" => {
+            let link = s.term.lock().unwrap().hyperlink_at(r.row, r.col);
+            return Ok(serde_json::to_string(&link).unwrap());
+        }
+        "term.get_range_text" => {
+            let text = {
+                let term = s.term.lock().unwrap();
+                let above = term.scrollback_len() as i64;
+                term.extract_range_text(r.start_row - above, r.start_col, r.end_row - above, r.end_col)
+            };
+            return Ok(serde_json::to_string(&text).unwrap());
+        }
+        _ => {
+            return Err(format!("unknown command {}", name));
+        }
+    }
+    Ok(nothing)
+}

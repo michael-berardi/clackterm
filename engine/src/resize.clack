@@ -1,0 +1,318 @@
+// Another size: lines that were wrapped are wrapped again for the new width, and nothing of the history is lost.
+
+use crate::cell:: {
+    packed_used, packed_wrapped, unpack_row, Cell, Row, BLANK
+};
+use crate::terminal:: {
+    default_tabs, sane, Terminal
+};
+
+/// A place in the rows that has to be found again afterwards.
+#[derive(Clone, Copy)]
+struct Place {
+    row: usize,
+    col: usize,
+}
+
+impl Terminal {
+    /// Any picture that a program is drawing with mode 2026 ends here: it was made for the old size.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let cols = sane(cols, 2);
+        let rows = sane(rows, 1);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        self.end_sync();
+        if self.alt {
+            std::mem::swap(&mut self.screen, &mut self.other);
+            std::mem::swap(&mut self.saved, &mut self.other_saved);
+        }
+        // From here `screen` is the primary one. While the alternate one is in use, its cursor is the saved one.
+        let cursor = if self.alt {
+            self.saved
+        } else {
+            self.cur
+        };
+        let mut places = vec![
+        Place {
+            row: cursor.row, col: if cursor.wrap_next {
+                cursor.col + 1
+            } else {
+                cursor.col
+            }
+        },
+        Place {
+            row: self.saved.row, col: self.saved.col
+        },
+        ];
+        self.resize_primary(cols, rows, &mut places);
+        let at_edge = places[0].col >= cols;
+        self.saved.row = std::cmp::min(places[1].row, rows - 1);
+        self.saved.col = std::cmp::min(places[1].col, cols - 1);
+        self.saved.wrap_next = false;
+        if self.alt {
+            std::mem::swap(&mut self.screen, &mut self.other);
+            std::mem::swap(&mut self.saved, &mut self.other_saved);
+            self.cur.row = cut_screen(&mut self.screen, cols, rows, self.cur.row);
+            self.cur.wrap_next = false;
+            self.saved.row = std::cmp::min(self.saved.row, rows - 1);
+            self.saved.col = std::cmp::min(self.saved.col, cols - 1);
+        } else {
+            cut_screen(&mut self.other, cols, rows, 0);
+            self.cur.row = std::cmp::min(places[0].row, rows - 1);
+            self.cur.col = places[0].col;
+            self.cur.wrap_next = at_edge && self.modes.autowrap;
+        }
+        self.cur.col = std::cmp::min(self.cur.col, cols - 1);
+        let old = self.tabs.len();
+        self.tabs.truncate(cols);
+        if cols > old {
+            self.tabs.extend_from_slice(&default_tabs(cols)[old..]);
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.top = 0;
+        self.bottom = rows - 1;
+        self.view.resize(rows);
+    }
+
+    fn resize_primary(&mut self, cols: usize, rows: usize, places: &mut Vec<Place>) {
+        let old_rows = self.rows;
+        let old_cols = self.cols;
+        let mut screen = std::mem::take(&mut self.screen);
+        let mut content = places[0].row + 1;
+        for r in content..old_rows {
+            if screen[r].used() > 0 {
+                content = r + 1;
+            }
+        }
+        screen.truncate(content);
+        let was_full = content == old_rows;
+        // The row at the top of the viewport, counted from the oldest row.
+        let mut reading = self.history.len() - self.offset;
+        let mut dropped: usize = 0;
+
+        if cols != old_cols {
+            // Rows of the history that the first row of the screen goes on from are wrapped with it.
+            let mut lead: Vec<Row> = Vec::new();
+            let mut joined = screen[0].wrapped;
+            while joined {
+                match self.history.pop() {
+                    Some(packed) => {
+                        joined = packed_wrapped(&packed);
+                        lead.push(self.unpacked(&packed, old_cols));
+                    }
+                    None => joined = false,
+                }
+            }
+            lead.reverse();
+            let moved = lead.len();
+            let above = self.history.len();
+            for p in places.iter_mut() {
+                p.row += moved;
+            }
+            if reading >= above {
+                places.push(Place {
+                    row: reading - above, col: 0
+                });
+            }
+            lead.append(&mut screen);
+            self.rewrap_history(cols, old_cols, &mut reading);
+            screen = rewrap(lead, cols, old_cols, places);
+            if places.len() > 2 {
+                reading = self.history.len() + places[2].row;
+            }
+        }
+
+        let n = screen.len();
+        if n > rows {
+            let excess = n - rows;
+            for row in screen.drain(..excess) {
+                if self.history.push(&row.cells, row.wrapped, &self.graphemes) {
+                    dropped += 1;
+                }
+            }
+            for p in places.iter_mut() {
+                p.row = p.row.saturating_sub(excess);
+            }
+        } else if n < rows && was_full {
+            let mut back: Vec<Row> = Vec::new();
+            while back.len() < rows - n {
+                match self.history.pop() {
+                    Some(packed) => back.push(self.unpacked(&packed, cols)),
+                    None => break,
+                }
+            }
+            back.reverse();
+            for p in places.iter_mut() {
+                p.row += back.len();
+            }
+            back.append(&mut screen);
+            screen = back;
+        }
+        while screen.len() < rows {
+            screen.push(Row::new(cols));
+        }
+        self.screen = screen;
+        if !self.follow {
+            self.offset = self.history.len().saturating_sub(reading.saturating_sub(dropped));
+            self.follow = self.offset == 0;
+        }
+    }
+
+    fn unpacked(&mut self, packed: &[u8], cols: usize) -> Row {
+        let mut cells: Vec<Cell> = Vec::with_capacity(cols);
+        unpack_row(packed, &mut self.graphemes, &mut cells);
+        cells.resize(cols, BLANK);
+        Row {
+            cells: cells, wrapped: packed_wrapped(packed)
+        }
+    }
+
+    fn rewrap_history(&mut self, cols: usize, old_cols: usize, reading: &mut usize) {
+        let mut old = self.history.take();
+        let total = old.len();
+        let mark = *reading;
+        let mut made: usize = 0;
+        let mut dropped: usize = 0;
+        let mut i: usize = 0;
+        while i < total {
+            let mut j = i + 1;
+            while j < total && packed_wrapped(&old [j]) {
+                j += 1;
+            }
+            if j == i + 1 && packed_used(&old [i]) <= cols {
+                if mark == i {
+                    *reading = made;
+                }
+                if self.history.push_packed(std::mem::take(&mut old [i])) {
+                    dropped += 1;
+                }
+                made += 1;
+            } else {
+                let mut group: Vec<Row> = Vec::with_capacity(j - i);
+                for k in i..j {
+                    group.push(self.unpacked(&old [k], old_cols));
+                }
+                let start = made;
+                let mut place = vec![Place {
+                    row: 0, col: 0
+                }];
+                if mark >= i && mark < j {
+                    place[0].row = mark - i;
+                }
+                for row in rewrap(group, cols, old_cols, &mut place) {
+                    if self.history.push(&row.cells, row.wrapped, &self.graphemes) {
+                        dropped += 1;
+                    }
+                    made += 1;
+                }
+                if mark >= i && mark < j {
+                    *reading = start + place[0].row;
+                }
+            }
+            i = j;
+        }
+        * reading = reading.saturating_sub(dropped);
+    }
+}
+
+/// Wraps rows of `old_cols` columns for `cols`, and moves the places along with their cells.
+fn rewrap(old: Vec<Row>, cols: usize, old_cols: usize, places: &mut Vec<Place>) -> Vec<Row> {
+    let before = places.clone();
+    let mut out: Vec<Row> = Vec::new();
+    let mut line: Vec<Cell> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < old.len() {
+        let mut j = i + 1;
+        while j < old.len() && old [j].wrapped {
+            j += 1;
+        }
+        line.clear();
+        starts.clear();
+        for k in i..j {
+            starts.push(line.len());
+            let row = &old [k];
+            let mut end = row.used();
+            if k + 1 < j {
+                // The last column is empty if a wide character did not fit there.
+                let skipped = old [k + 1].cells[0].is_wide() && row.cells[old_cols - 1].is_blank();
+                end = if skipped {
+                    old_cols - 1
+                } else {
+                    old_cols
+                };
+            }
+            line.extend_from_slice(&row.cells[..end]);
+        }
+        let first = out.len();
+        let mut cuts: Vec<usize> = Vec::new();
+        let mut at: usize = 0;
+        loop {
+            let mut end = std::cmp::min(at + cols, line.len());
+            if end < line.len() && line[end].is_spacer() {
+                end -= 1;
+            }
+            let mut cells: Vec<Cell> = Vec::with_capacity(cols);
+            cells.extend_from_slice(&line[at..end]);
+            cells.resize(cols, BLANK);
+            out.push(Row {
+                cells: cells, wrapped: if at == 0 {
+                    old [i].wrapped
+                } else {
+                    true
+                }
+            });
+            cuts.push(at);
+            at = end;
+            if at >= line.len() {
+                break;
+            }
+        }
+        for (n, p) in before.iter().enumerate() {
+            if p.row < i || p.row >= j {
+                continue;
+            }
+            let pos = starts[p.row - i] + p.col;
+            let mut c = cuts.len() - 1;
+            while cuts[c] > pos {
+                c -= 1;
+            }
+            let mut col = pos - cuts[c];
+            if col >= cols {
+                // Right behind a full row the next character wraps. Further out there is only empty space.
+                col = if pos == line.len() {
+                    cols
+                } else {
+                    cols - 1
+                };
+            }
+            places[n] = Place {
+                row: first + c, col: col
+            };
+        }
+        i = j;
+    }
+    out
+}
+
+/// Cuts a screen that is not wrapped again. Rows go at the top only as far as the cursor needs it. Gives its new row.
+fn cut_screen(screen: &mut Vec<Row>, cols: usize, rows: usize, cursor: usize) -> usize {
+    let excess = (cursor + 1).saturating_sub(rows);
+    screen.drain(..excess);
+    screen.truncate(rows);
+    for row in screen.iter_mut() {
+        if cols < row.cells.len() && row.cells[cols].is_spacer() {
+            row.cells[cols - 1] = BLANK;
+        }
+        if cols != row.cells.len() {
+            row.cells.resize(cols, BLANK);
+            row.wrapped = false;
+        }
+    }
+    while screen.len() < rows {
+        screen.push(Row::new(cols));
+    }
+    cursor - excess
+}

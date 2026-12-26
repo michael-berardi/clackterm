@@ -1,0 +1,14 @@
+//! The native half of the ClackTerm app, without a window: shells on pseudo-terminals, one engine each, and the frames
+//! they draw. `native/host.cl` connects it to Bezel.
+
+mod commands;
+mod hub;
+mod session;
+
+pub use commands::handle;
+pub use hub:: {
+    Event, Hub
+};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,65 @@
+[app]
+name = "ClackTerm"
+version = "0.1.0"
+web = "web/dist"
+
+[window]
+title = "ClackTerm"
+width = 960
+height = 620
+min_width = 420
+min_height = 240
+title_bar = "overlay"
+traffic_light_position = [14, 24]
+vibrancy = "sidebar"
+file_drops = true
+
+[security]
+csp = "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'"
+capabilities = [
+  "window", "window:control", "opener", "clipboard:read", "clipboard:write", "app:info",
+  "native:term:create", "native:term:write", "native:term:resize", "native:term:scroll",
+  "native:term:snap_bottom", "native:term:snapshot", "native:term:close", "native:term:search",
+  "native:term:hyperlink_at", "native:term:get_range_text", "native:term:set_theme",
+  "native:term:list", "native:term:visible", "native:term:clear",
+]
+
+[native]
+clack_sources = ["native/host.cl"]
+
+[menu]
+window_close = false
+items = [
+  "File|new-tab|New Tab|CmdOrCtrl+T",
+  "File|split-right|Split Right|CmdOrCtrl+D",
+  "File|split-down|Split Down|CmdOrCtrl+Shift+D",
+  "File|close|Close|CmdOrCtrl+W",
+  "Edit|find|Find…|CmdOrCtrl+F",
+  "Edit|clear|Clear|CmdOrCtrl+K",
+  "View|zoom-in|Bigger|CmdOrCtrl+Plus",
+  "View|zoom-out|Smaller|CmdOrCtrl+-",
+  "View|zoom-reset|Actual Size|CmdOrCtrl+0",
+  "View|theme:pareto-dark|Pareto Dark|",
+  "View|theme:pareto-light|Pareto Light|",
+  "View|theme:ghost-dark|Ghost Dark|",
+  "View|theme:solarized-dark|Solarized Dark|",
+  "Window|next-pane|Next Pane|CmdOrCtrl+]",
+  "Window|previous-pane|Previous Pane|CmdOrCtrl+[",
+  "Window|next-tab|Next Tab|CmdOrCtrl+Shift+]",
+  "Window|previous-tab|Previous Tab|CmdOrCtrl+Shift+[",
+]
+
+[updates]
+repo = "michael-berardi/clackterm"
+
+[bundle]
+identifier = "com.paretocybernetics.clackterm"
+executable = "clackterm"
+icon = "icon.icns"
+category = "developer-tools"
+copyright = "Copyright 2026 Pareto Cybernetics"
+minimum_macos = "14.0"
+info_plist = "Info.plist"
+
+[bundle.resources]
+"build/licenses/" = "licenses/"

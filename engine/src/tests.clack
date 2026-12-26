@@ -1,0 +1,793 @@
+use crate::benches::sample;
+use crate::cell:: {
+    get_u16, get_u32, pack_row, palette, rgb, unpack_row, Graphemes, Row
+};
+use crate::frame:: {
+    ALT_SCREEN, BELL, CURSOR_VISIBLE, FOLLOW_BOTTOM, FULL_SNAPSHOT, HAS_TITLE, KITTY_KEYBOARD, SYNC_FLUSH
+};
+use crate:: {
+    wcwidth, Attrs, Cell, Color, FeedResult, SearchMatch, Terminal
+};
+
+// ---- a decoder written from the protocol, not from the encoder ----
+
+#[derive(Clone, Debug, PartialEq)]
+struct Run {
+    col: usize, count: usize, fg: u32, bg: u32, attrs: u16, text: String
+}
+
+struct Line {
+    index: usize, flags: u8, runs: Vec<Run>
+}
+
+struct Frame {
+    flags: u8, mouse: u8, style: u8, cols: usize, rows: usize, cursor_col: usize, cursor_row: usize,
+    scrollback: u32, offset: u32, seq: u32, session: String, title: String, extra: usize, lines: Vec<Line>,
+}
+
+fn text_of(b: &[u8]) -> String {
+    String::from_utf8(b.to_vec()).unwrap()
+}
+
+fn decode(b: &[u8]) -> Frame {
+    assert_eq!(&b[0..4], b"CTRM");
+    assert_eq!(b[4], 1);
+    let count = get_u16(b, 28);
+    let session_len = get_u16(b, 30);
+    let title_len = get_u16(b, 32);
+    let mut at = 36 + session_len;
+    let session = text_of(&b[36..at]);
+    let title = text_of(&b[at..at + title_len]);
+    at += title_len;
+    let mut lines: Vec<Line> = Vec::new();
+    for _ in 0..count {
+        let mut line = Line {
+            index: get_u16(b, at), flags: b[at + 2], runs: Vec::new()
+        };
+        let runs = get_u16(b, at + 3);
+        at += 5;
+        for _ in 0..runs {
+            let len = get_u16(b, at + 14);
+            line.runs.push(Run {
+                col: get_u16(b, at), count: get_u16(b, at + 2), fg: get_u32(b, at + 4), bg: get_u32(b, at + 8),
+                attrs: get_u16(b, at + 12) as u16, text: text_of(&b[at + 16..at + 16 + len]),
+            });
+            at += 16 + len;
+        }
+        assert_eq!(line.flags & 2 != 0, runs == 0);
+        lines.push(line);
+    }
+    assert_eq!(at, b.len());
+    Frame {
+        flags: b[5], mouse: b[6], style: b[7], cols: get_u16(b, 8), rows: get_u16(b, 10), cursor_col: get_u16(b, 12),
+        cursor_row: get_u16(b, 14), scrollback: get_u32(b, 16), offset: get_u32(b, 20), seq: get_u32(b, 24),
+        session: session, title: title, extra: get_u16(b, 34), lines: lines,
+    }
+}
+
+fn full(t: &mut Terminal) -> Frame {
+    decode(&t.encode_frame("", true))
+}
+
+fn delta(t: &mut Terminal) -> Frame {
+    decode(&t.encode_frame("", false))
+}
+
+fn shown(f: &Frame, row: usize) -> String {
+    let mut out = String::new();
+    for line in &f.lines {
+        if line.index != row {
+            continue;
+        }
+        let mut col: usize = 0;
+        for r in &line.runs {
+            while col < r.col {
+                out.push(' ');
+                col += 1;
+            }
+            out.push_str(&r.text);
+            col = r.col + r.count;
+        }
+    }
+    out
+}
+
+fn feed(t: &mut Terminal, s: &str) -> FeedResult {
+    t.feed(s.as_bytes())
+}
+
+fn answer(t: &mut Terminal, s: &str) -> String {
+    text_of(&feed(t, s).responses)
+}
+
+fn small(s: &str) -> Terminal {
+    let mut t = Terminal::new(10, 4, 100);
+    feed(&mut t, s);
+    t
+}
+
+/// The live screen as text, rows joined by `|`.
+fn screen(t: &Terminal) -> String {
+    let rows: Vec<String> = (0..t.rows()).map(|r| row(t, r)).collect();
+    rows.join("|")
+}
+
+fn row(t: &Terminal, r: usize) -> String {
+    t.extract_range_text(r as i64, 0, r as i64, 9999)
+}
+
+fn pen(s: &str) -> Cell {
+    let t = small(&format!("{}x", s));
+    t.cell(0, 0).unwrap()
+}
+
+// ---- cells ----
+
+#[test]
+fn widths() {
+    for (cp, w) in [(0x41, 1), (0xe9, 1), (0x4e2d, 2), (0xac00, 2), (0x1f600, 2), (0xff21, 2), (0x301, 0), (0x200d, 0),
+    (0xfe0f, 0), (0x200b, 0), (0x2500, 1), (0x2588, 1), (0xe0b0, 1), (0x3000, 2), (0x7, 0), (0x1161, 0), (0x20000, 2), (0xad, 1)] {
+        assert_eq!(wcwidth(cp), w, "U+{:04X}", cp);
+    }
+}
+
+#[test]
+fn colors_pack_as_in_the_protocol() {
+    assert_eq!(Color::Default.pack(), 0);
+    assert_eq!(Color::Palette(196).pack(), 0x010000c4);
+    assert_eq!(Color::Rgb(1, 2, 255).pack(), 0x020102ff);
+    for c in [Color::Default, Color::Palette(7), Color::Rgb(9, 8, 7)] {
+        assert_eq!(Color::unpack(c.pack()), c);
+    }
+    assert_eq!(std::mem::size_of::<Cell>(), 16);
+}
+
+#[test]
+fn packed_rows_unpack_to_the_same_cells() {
+    let mut t = small("a\x1b[31mbc\x1b[44m  \x1b[0m中e\u{301}\x1b[4mz");
+    let mut g = Graphemes::new();
+    let mut packed: Vec<u8> = Vec::new();
+    let cells: Vec<Cell> = (0..10).map(|c| t.cell(0, c).unwrap()).collect();
+    pack_row(&cells, true, &t.graphemes, &mut packed);
+    let mut back: Vec<Cell> = Vec::new();
+    unpack_row(&packed, &mut g, &mut back);
+    assert_eq!(back.len(), 9);
+    let mut again: Vec<u8> = Vec::new();
+    pack_row(&back, true, &g, &mut again);
+    assert_eq!(packed, again);
+    for c in 0..7 {
+        assert_eq!(back[c], cells[c]);
+    }
+    assert_eq!(full(&mut t).lines[0].runs.len(), 6);
+    assert_eq!(Row::new(3).used(), 0);
+}
+
+// ---- parsing ----
+
+#[test]
+fn utf8_in_pieces_and_broken() {
+    let mut t = Terminal::new(10, 2, 0);
+    for b in "é中😀".as_bytes() {
+        t.feed(&[*b]);
+    }
+    assert_eq!(row(&t, 0), "é中😀");
+    let mut t = Terminal::new(20, 2, 0);
+    t.feed(&[0x61, 0xff, 0x62, 0xe4, 0xb8, 0x63, 0xc0, 0x80, 0xed, 0xa0, 0x80, 0x64, 0xe4]);
+    t.feed(b"\x1b[1me");
+    assert_eq!(row(&t, 0), "a\u{fffd}b\u{fffd}c\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}d\u{fffd}e");
+}
+
+#[test]
+fn any_split_gives_the_same_screen() {
+    let s = "a\x1b[1;31mb\x1b[38;2;1;2;3mc\x1b]0;title\x07中\x1b[2;3Hq\x1bP1$r0m\x1b\\\x1b[?2004h\r\nz\x1b]8;;http://x/\x1b\\L\x1b]8;;\x1b\\e\u{301}";
+    let mut whole = Terminal::new(20, 5, 10);
+    feed(&mut whole, s);
+    let want = whole.encode_frame("s", true);
+    for size in 1..7 {
+        let mut t = Terminal::new(20, 5, 10);
+        for part in s.as_bytes().chunks(size) {
+            t.feed(part);
+        }
+        assert_eq!(t.encode_frame("s", true), want);
+    }
+}
+
+#[test]
+fn strings_and_bad_sequences_leave_no_trace() {
+    assert_eq!(screen(&small("a\x1bPq#0;1\x07x\x1b\\b\x1b_Gf=1\x1b\\c\x1b^p\x1b\\d\x1bXs\x1b\\e")), "abcde|||");
+    assert_eq!(screen(&small("a\x1b[1\x18b\x1b[<>5mc\x1b[1$2zd")), "abcd|||");
+    assert_eq!(screen(&small("a\x1b[2\nCb")), "a|   b||");
+    assert_eq!(screen(&small("\x1b[1;2;3;4;5;6;7;8;9;1;2;3;4;5;6;7;8;9;1;2;3;4;5;6;7;8;9;1;2;3;4;5;6;7;8;9mx")), "x|||");
+    assert_eq!(screen(&small("\x1b[99999999999999999999Cx")), "         x|||");
+}
+
+/// No bytes may stop the engine, and every frame can be read.
+#[test]
+fn survives_anything(input: Vec<u8>, cols: u8, rows: u8) {
+    let mut t = Terminal::new(cols as usize % 12, rows as usize % 6, 5);
+    t.feed(&input);
+    t.scroll_viewport(2);
+    decode(&t.encode_frame("x", false));
+    t.resize(rows as usize % 9 + 2, cols as usize % 7 + 1);
+    t.feed(&input);
+    decode(&t.encode_frame("x", true));
+    t.extract_text(100);
+    t.search("a", false);
+}
+
+/// The same with pieces of real sequences, which plain bytes hardly ever form.
+#[test]
+fn survives_sequences(picks: Vec<u16>) {
+    let finals = b"@ABCDEFGHIJKLMPSTXZ`abcdefghlmnrsu";
+    let mut t = Terminal::new(7, 4, 6);
+    for p in &picks {
+        let v = *p as usize;
+        let n = v / 64 % 12;
+        match v % 16 {
+            0 => {
+                feed(&mut t, "中文e\u{301}🇩🇪");
+            }
+            1 => {
+                feed(&mut t, "wrap me around");
+            }
+            2 => {
+                feed(&mut t, "\r\n");
+            }
+            3 => {
+                t.resize(n + 2, v / 1024 % 6 + 1);
+            }
+            4 => {
+                t.scroll_viewport(n as i64 - 4);
+            }
+            5 => {
+                feed(&mut t, if n % 2 == 0 {
+                    "\x1b[?1049h"
+                } else {
+                    "\x1b[?1049l"
+                });
+            }
+            6 => {
+                feed(&mut t, if n % 2 == 0 {
+                    "\x1b[?2026h"
+                } else {
+                    "\x1b[?2026l"
+                });
+            }
+            7 => {
+                feed(&mut t, if n % 2 == 0 {
+                    "\x1b[4h\x1b[44m"
+                } else {
+                    "\x1b[4l\x1b[0m"
+                });
+            }
+            8 => {
+                feed(&mut t, "\x1bM");
+            }
+            9 => {
+                feed(&mut t, if n % 2 == 0 {
+                    "\x1b[?6h"
+                } else {
+                    "\x1b[?7l"
+                });
+            }
+            _ => {
+                feed(&mut t, &format!("\x1b[{};{}{}", n, v / 1024 % 9, finals[v / 16 % finals.len()] as char));
+            }
+        }
+        assert!(t.viewport_offset() <= t.scrollback_len());
+        assert_eq!(t.is_follow_bottom(), t.viewport_offset() == 0);
+        for r in 0..t.rows() {
+            for c in 0..t.cols() {
+                let cell = t.cell(r, c).unwrap();
+                if cell.is_wide() {
+                    assert!(t.cell(r, c + 1).unwrap().is_spacer());
+                }
+                if cell.is_spacer() {
+                    assert!(t.cell(r, c - 1).unwrap().is_wide());
+                }
+            }
+        }
+        // What the deltas add up to is what a snapshot shows.
+        if n == 3 && !t.sync_active() {
+            t.encode_frame("", false);
+            assert_eq!(t.dirty_count(), 0);
+        }
+    }
+    t.extract_text(50);
+}
+
+/// A page that only gets deltas shows the same as one that gets snapshots.
+#[test]
+fn deltas_add_up_to_the_snapshot() {
+    let mut t = Terminal::new(12, 5, 8);
+    let mut page: Vec<Vec<Run>> = vec![Vec::new(); 5];
+    let steps = ["hello\r\n", "\x1b[31mred\x1b[0m\r\n\r\n", "a\r\nb\r\nc\r\nd", "\x1b[2;4r\x1b[4;1Hx\n\ny\x1b[r", "\x1b[H\x1b[2K中", "\x1b[3;1H\x1b[2L",
+    "\x1b[5;1Hone\r\ntwo\r\nthree\r\n", "\x1b[1;3r\x1b[3;1H\n\n\x1b[r", "\x1b[5;1H1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9", "\x1b[?1049hfull", "\x1b[?1049l", "\x1b[3J"];
+    for (i, s) in steps.iter().enumerate() {
+        feed(&mut t, s);
+        if i == 6 {
+            t.scroll_viewport(2);
+        }
+        for line in delta(&mut t).lines {
+            page[line.index] = line.runs.clone();
+        }
+        for line in full(&mut t).lines {
+            assert_eq!(page[line.index], line.runs, "step {} row {}", i, line.index);
+        }
+    }
+}
+
+// ---- cursor and erasing ----
+
+#[test]
+fn cursor_moves() {
+    let cases = [("\x1b[3;4H", 2, 3), ("\x1b[3;4H\x1b[A", 1, 3), ("\x1b[9B", 3, 0), ("\x1b[5C\x1b[2D", 0, 3), ("\x1b[3;4f\x1b[E", 3, 0),
+    ("\x1b[3;4H\x1b[2F", 0, 0), ("\x1b[7G", 0, 6), ("\x1b[3d", 2, 0), ("\x1b[99;99H", 3, 9), ("\x1b[5`\x1b[2a\x1b[2e", 2, 6),
+    ("ab\x08\x08\x08", 0, 0), ("a\tb", 0, 9), ("\t\t\x1b[Z", 0, 8), ("\x1b[3Ia", 0, 9), ("\x1b[3G\x1bH\r\t", 0, 2), ("\x1b[3g\t", 0, 9),
+    ("abc\x1b7\x1b[3;3H\x1b8", 0, 3), ("\x1b[2;3H\x1b[s\x1b[H\x1b[u", 1, 2), ("ab\x1bE", 1, 0), ("ab\x1bD", 1, 2), ("\x1b[20hab\n", 1, 0)];
+    for (s, r, c) in cases {
+        assert_eq!(small(s).cursor(), (r, c), "{:?}", s);
+    }
+}
+
+#[test]
+fn origin_mode_and_region() {
+    let mut t = small("1\r\n2\r\n3\r\n4\x1b[2;3r");
+    assert_eq!(t.cursor(), (0, 0));
+    feed(&mut t, "\x1b[3;1H\n");
+    assert_eq!(screen(&t), "1|3||4");
+    assert_eq!(t.scrollback_len(), 0);
+    feed(&mut t, "\x1b[2;1H\x1bM");
+    assert_eq!(screen(&t), "1||3|4");
+    feed(&mut t, "\x1b[?6h\x1b[9;1H");
+    assert_eq!(t.cursor(), (2, 0));
+    assert_eq!(answer(&mut t, "\x1b[6n"), "\x1b[2;1R");
+}
+
+#[test]
+fn erases_and_shifts() {
+    let start = "abcdefghij\r\nklmnopqrst\r\nABCDEFGHIJ\x1b[2;4H";
+    for (s, want) in [("\x1b[K", "abcdefghij|klm|ABCDEFGHIJ|"), ("\x1b[1K", "abcdefghij|    opqrst|ABCDEFGHIJ|"), ("\x1b[2K", "abcdefghij||ABCDEFGHIJ|"),
+    ("\x1b[J", "abcdefghij|klm||"), ("\x1b[1J", "|    opqrst|ABCDEFGHIJ|"), ("\x1b[2J", "|||"), ("\x1b[3X", "abcdefghij|klm   qrst|ABCDEFGHIJ|"),
+    ("\x1b[2@", "abcdefghij|klm  nopqr|ABCDEFGHIJ|"), ("\x1b[2P", "abcdefghij|klmpqrst|ABCDEFGHIJ|"), ("\x1b[L", "abcdefghij||klmnopqrst|ABCDEFGHIJ"),
+    ("\x1b[M", "abcdefghij|ABCDEFGHIJ||"), ("\x1b[S", "klmnopqrst|ABCDEFGHIJ||"), ("\x1b[T", "|abcdefghij|klmnopqrst|ABCDEFGHIJ"),
+    ("\x1b[4hXY\x1b[4l", "abcdefghij|klmXYnopqr|ABCDEFGHIJ|"), ("Z\x1b[2b", "abcdefghij|klmZZZqrst|ABCDEFGHIJ|")] {
+        assert_eq!(screen(&small(&format!("{}{}", start, s))), want, "{:?}", s);
+    }
+    assert_eq!(small("\x1b[41m\x1b[K").cell(0, 5).unwrap().bg, palette(1));
+    assert_eq!(screen(&small("\x1b#8")), "EEEEEEEEEE|EEEEEEEEEE|EEEEEEEEEE|EEEEEEEEEE");
+}
+
+#[test]
+fn wraps_at_the_edge() {
+    let mut t = small("0123456789");
+    assert_eq!(t.cursor(), (0, 9));
+    feed(&mut t, "a");
+    assert_eq!((screen(&t), t.cursor()), ("0123456789|a||".to_string(), (1, 1)));
+    let f = full(&mut t);
+    assert_eq!((f.lines[0].flags & 1, f.lines[1].flags & 1), (0, 1));
+    assert_eq!(screen(&small("0123456789\r\nb")), "0123456789|b||");
+    assert_eq!(screen(&small("\x1b[?7l0123456789abc")), "012345678c|||");
+    assert_eq!(screen(&small("12345678\x1b[?7labc")), "12345678ac|||");
+}
+
+#[test]
+fn line_drawing_set() {
+    assert_eq!(screen(&small("\x1b(0lqk\x1b(Bq\x1b)0\x0ex\x0fx")), "┌─┐q│x|||");
+}
+
+// ---- wide characters ----
+
+#[test]
+fn wide_characters() {
+    assert_eq!(screen(&small("123456789中")), "123456789|中||");
+    assert_eq!(small("123456789中").extract_text(1), "123456789中");
+    assert_eq!(screen(&small("中文\x1b[2Gx")), " x文|||");
+    assert_eq!(screen(&small("中文\x1b[3Gx")), "中x|||");
+    assert_eq!(screen(&small("a中b\x1b[3G\x1b[P")), "a b|||");
+    let mut t = small("ab中c\x1b[1me\u{301}\u{302}f\x1b[m👍🏽");
+    let f = full(&mut t);
+    let runs: Vec<(usize, usize, &str)> = f.lines[0].runs.iter().map(|r| (r.col, r.count, r.text.as_str())).collect();
+    assert_eq!(runs, vec![(0, 2, "ab"), (2, 2, "中"), (4, 1, "c"), (5, 1, "e\u{301}\u{302}"), (6, 1, "f"), (7, 2, "👍")]);
+    assert_eq!(shown(&f, 1), "🏽");
+}
+
+#[test]
+fn flags_and_joined_emoji() {
+    let mut t = small("🇩🇪🇫🇷x❤\u{fe0f}");
+    let f = full(&mut t);
+    let runs: Vec<(usize, usize, &str)> = f.lines[0].runs.iter().map(|r| (r.col, r.count, r.text.as_str())).collect();
+    assert_eq!(runs, vec![(0, 2, "🇩🇪"), (2, 2, "🇫🇷"), (4, 1, "x"), (5, 1, "❤\u{fe0f}")]);
+    assert_eq!(t.cursor(), (0, 6));
+}
+
+// ---- styles ----
+
+#[test]
+fn sgr() {
+    let bits = [("1", Attrs::BOLD), ("2", Attrs::DIM), ("3", Attrs::ITALIC), ("4", Attrs::UNDERLINE), ("5", Attrs::BLINK), ("7", Attrs::INVERSE),
+    ("8", Attrs::HIDDEN), ("9", Attrs::STRIKETHROUGH), ("21", Attrs::DOUBLE_UNDERLINE), ("4:2", Attrs::DOUBLE_UNDERLINE), ("4:3", Attrs::CURLY_UNDERLINE),
+    ("4:0", 0), ("1;22", 0), ("1;3;23", Attrs::BOLD), ("4:3;24", 0), ("7;27", 0), ("1;4;0", 0), ("1;;3", Attrs::ITALIC), ("58:2::1:2:3;1", Attrs::BOLD), ("58;5;4;3", Attrs::ITALIC)];
+    for (s, want) in bits {
+        assert_eq!(pen(&format!("\x1b[{}m", s)).style().bits, want, "{}", s);
+    }
+    for (s, fg, bg) in [("31", palette(1), 0), ("97", palette(15), 0), ("107;30", palette(0), palette(15)), ("38;5;200", palette(200), 0), ("48;5;17", 0, palette(17)),
+    ("38;2;1;2;3", rgb(1, 2, 3), 0), ("48:2:4:5:6", 0, rgb(4, 5, 6)), ("38:2::7:8:9", rgb(7, 8, 9), 0), ("38:5:9;44", palette(9), palette(4)),
+    ("31;39", 0, 0), ("41;49", 0, 0), ("38;2;1;2;300", 0, 0), ("38;5;1;48;2;1;1;1", palette(1), rgb(1, 1, 1))] {
+        let c = pen(&format!("\x1b[{}m", s));
+        assert_eq!((c.fg, c.bg), (fg, bg), "{}", s);
+    }
+}
+
+// ---- modes, answers, OSC ----
+
+#[test]
+fn answers() {
+    let mut t = Terminal::new(80, 24, 0);
+    t.set_theme_bg(0x1e, 0x20, 0xff, true);
+    t.set_theme_fg(1, 2, 3);
+    for (ask, want) in [("\x1b[5n", "\x1b[0n"), ("\x1b[3;5H\x1b[6n", "\x1b[3;5R"), ("\x1b[?6n", "\x1b[?3;5R"), ("\x1b[c", "\x1b[?62;22c"), ("\x1b[0c", "\x1b[?62;22c"),
+    ("\x1b[>c", "\x1b[>1;10;0c"), ("\x1b[>q", "\x1bP>|ClackTerm(0.1.0)\x1b\\"), ("\x1b]11;?\x07", "\x1b]11;rgb:1e1e/2020/ffff\x07"),
+    ("\x1b]10;?\x1b\\", "\x1b]10;rgb:0101/0202/0303\x1b\\"), ("\x1b]12;?\x07", "\x1b]12;rgb:0101/0202/0303\x07"), ("\x1b[?996n", "\x1b[?997;1n"),
+    ("\x1b[?2026$p", "\x1b[?2026;2$y"), ("\x1b[?9999$p", "\x1b[?9999;0$y"), ("\x1b[4$p", "\x1b[4;2$y"), ("\x1b[18t", "\x1b[8;24;80t"),
+    ("\x1b[>1u\x1b[?u", "\x1b[?1u"), ("\x1b[<u\x1b[?u", "\x1b[?0u"), ("\x1b]52;c;?\x07", "")] {
+        assert_eq!(answer(&mut t, ask), want, "{:?}", ask);
+    }
+    assert_eq!(answer(&mut t, "\x1b[?2031h"), "");
+    t.set_theme_bg(255, 255, 255, false);
+    assert_eq!(text_of(&t.take_responses()), "\x1b[?997;2n");
+}
+
+#[test]
+fn modes_reach_the_header() {
+    let mut t = small("\x1b[?1;1004;2004;1002;1006h\x1b[5 q\x1b[?1007l\x1b[>4;1m");
+    let f = full(&mut t);
+    assert_eq!(f.flags, FULL_SNAPSHOT | CURSOR_VISIBLE | FOLLOW_BOTTOM | 0x10 | 0x20 | 0x40);
+    assert_eq!((f.mouse, f.style, f.extra), (0x13, 4, HAS_TITLE | KITTY_KEYBOARD));
+    assert!(feed(&mut t, "\x1b[?25l").dirty);
+    assert!(t.has_ready_frame());
+    let f = delta(&mut t);
+    assert_eq!((f.flags & CURSOR_VISIBLE, f.lines.len()), (0, 0));
+    assert!(!feed(&mut t, "\x1b[?25l").dirty);
+    feed(&mut t, "\x1b[?5;9;1005;1007h\x1b[?1006l\x1b[?12l");
+    let f = full(&mut t);
+    assert_eq!((f.flags & 0x80, f.mouse, f.style), (0x80, 0x61, 5));
+    feed(&mut t, "\x1bc");
+    let f = full(&mut t);
+    assert_eq!((f.flags, f.mouse, f.style, f.extra), (FULL_SNAPSHOT | CURSOR_VISIBLE | FOLLOW_BOTTOM, 0x40, 0, HAS_TITLE));
+}
+
+#[test]
+fn osc_title_folder_clipboard() {
+    let mut t = Terminal::new(20, 2, 0);
+    let r = feed(&mut t, "\x1b]0;Tëst; one\x07\x07");
+    assert!(r.title_changed && r.bell);
+    let f = decode(&t.encode_frame("pane-é", false));
+    assert_eq!((f.title.as_str(), f.session.as_str(), f.extra), ("Tëst; one", "pane-é", HAS_TITLE | BELL));
+    assert_eq!(delta(&mut t).extra, 0);
+    assert!(!feed(&mut t, "\x1b]2;Tëst; one\x1b\\").title_changed);
+    feed(&mut t, "\x1b[22;0t\x1b]2;other\x07\x1b[23;0t");
+    assert_eq!(t.title(), "Tëst; one");
+    feed(&mut t, "\x1b]7;file://host/tmp/a%20b\x07");
+    assert_eq!(t.cwd(), "/tmp/a b");
+    assert_eq!(feed(&mut t, "\x1b]52;c;aMOp\x07").clipboard_set, Some("hé".to_string()));
+    assert_eq!(feed(&mut t, "\x1b]52;c;%%%\x07").clipboard_set, None);
+}
+
+#[test]
+fn hyperlinks() {
+    let mut t = Terminal::new(10, 2, 10);
+    feed(&mut t, "a\x1b]8;id=1;http://x.y/?a;b\x07bc\x1b[0md\x1b]8;;\x07e");
+    let url = Some("http://x.y/?a;b".to_string());
+    assert_eq!((t.hyperlink_at(0, 0), t.hyperlink_at(0, 1), t.hyperlink_at(0, 3), t.hyperlink_at(0, 4)), (None, url.clone(), url.clone(), None));
+    let f = full(&mut t);
+    assert_eq!((f.lines[0].runs[1].text.as_str(), f.lines[0].runs[1].attrs), ("bcd", Attrs::HAS_HYPERLINK));
+    feed(&mut t, "\r\n\r\n");
+    t.scroll_viewport(1);
+    assert_eq!((t.hyperlink_at(0, 2), t.hyperlink_at(1, 2), t.hyperlink_at(9, 9)), (url, None, None));
+}
+
+#[test]
+fn unused_links_are_forgotten() {
+    let mut t = Terminal::new(10, 2, 3);
+    for i in 0..5000 {
+        feed(&mut t, &format!("\x1b]8;;http://x/{}\x07L\x1b]8;;\x07e\u{301}\r\n", i));
+    }
+    assert!(t.links.len() < 1100);
+    t.scroll_viewport(3);
+    assert_eq!(t.hyperlink_at(0, 0), Some("http://x/4996".to_string()));
+    assert_eq!(t.extract_text(1), "Le\u{301}");
+}
+
+// ---- alternate screen ----
+
+#[test]
+fn alternate_screen() {
+    let mut t = small("one\r\ntwo\r\n3\r\n4\r\n5");
+    assert_eq!(t.scrollback_len(), 1);
+    t.scroll_viewport(1);
+    feed(&mut t, "\x1b[?1049h\x1b[Hfull\r\n\n\n\n\n");
+    assert!(t.is_alt_screen() && t.is_follow_bottom());
+    let f = full(&mut t);
+    assert_eq!((f.flags & ALT_SCREEN, f.scrollback, f.offset), (ALT_SCREEN, 0, 0));
+    t.scroll_viewport(5);
+    assert_eq!(t.viewport_offset(), 0);
+    feed(&mut t, "\x1b[?1049l");
+    assert_eq!((screen(&t), t.cursor(), t.scrollback_len()), ("two|3|4|5".to_string(), (3, 1), 1));
+}
+
+// ---- synchronized output ----
+
+#[test]
+fn sync_holds_back_half_a_picture() {
+    let mut t = small("old");
+    full(&mut t);
+    let r = feed(&mut t, "\x1b[?2026h\x1b[2J\x1b[H");
+    assert!(r.sync_active && t.sync_active() && !t.has_ready_frame());
+    assert!(t.encode_frame("", false).is_empty());
+    assert_eq!(shown(&full(&mut t), 0), "old");
+    feed(&mut t, "new\r\nline");
+    assert!(!t.has_ready_frame());
+    assert!(!feed(&mut t, "\x1b[?2026l").sync_active);
+    assert!(t.has_ready_frame());
+    let f = delta(&mut t);
+    assert_eq!((shown(&f, 0), shown(&f, 1), f.lines.len(), f.extra), ("new".to_string(), "line".to_string(), 2, SYNC_FLUSH));
+    assert!(!t.has_ready_frame());
+    assert_eq!(delta(&mut t).extra, 0);
+}
+
+#[test]
+fn finished_pictures_are_sent_while_the_next_is_drawn() {
+    let mut t = small("");
+    full(&mut t);
+    feed(&mut t, "\x1b[?2026h\x1b[Hone\x1b[?2026l\x1b[?2026h\x1b[2J");
+    assert!(t.sync_active() && t.has_ready_frame());
+    assert_eq!(shown(&delta(&mut t), 0), "one");
+    assert!(!t.has_ready_frame());
+    feed(&mut t, "\x1b[Htwo\x1b[?2026l");
+    assert_eq!(shown(&delta(&mut t), 0), "two");
+}
+
+#[test]
+fn sync_ends_by_itself() {
+    let mut t = small("");
+    full(&mut t);
+    feed(&mut t, "\x1b[?2026hstuck");
+    assert!(!t.has_ready_frame());
+    t.sync_since -= 151 * 1_000_000;
+    assert!(t.has_ready_frame() && !t.sync_active());
+    let f = delta(&mut t);
+    assert_eq!((shown(&f, 0), f.extra), ("stuck".to_string(), SYNC_FLUSH));
+}
+
+#[test]
+fn an_unchanged_repaint_sends_no_rows() {
+    let mut t = small("same\r\ntext");
+    full(&mut t);
+    feed(&mut t, "\x1b[2J\x1b[Hsame\r\ntext");
+    assert_eq!((t.dirty_count(), delta(&mut t).lines.len(), t.dirty_count()), (4, 0, 0));
+}
+
+// ---- viewport ----
+
+fn counted(from: usize, to: usize) -> String {
+    (from..to).map(|i| format!("\r\n{}", i)).collect::<Vec<String>>().join("")
+}
+
+#[test]
+fn viewport_follows_or_stays() {
+    let mut t = small(&counted(1, 11));
+    assert_eq!((t.scrollback_len(), t.viewport_offset(), t.is_follow_bottom()), (7, 0, true));
+    t.scroll_viewport(3);
+    assert!(!t.is_follow_bottom());
+    let f = full(&mut t);
+    assert_eq!((shown(&f, 0), shown(&f, 3), f.flags & FOLLOW_BOTTOM, f.offset, f.cursor_row), ("4".to_string(), "7".to_string(), 0, 3, 0xffff));
+    feed(&mut t, &counted(11, 14));
+    assert_eq!(t.viewport_offset(), 6);
+    assert_eq!(delta(&mut t).lines.len(), 0);
+    assert_eq!(shown(&full(&mut t), 0), "4");
+    t.scroll_viewport(-2);
+    assert_eq!(t.viewport_offset(), 4);
+    t.scroll_viewport(-99);
+    assert!(t.is_follow_bottom());
+    t.scroll_to_offset(9999);
+    assert_eq!((t.viewport_offset(), shown(&delta(&mut t), 1)), (10, "1".to_string()));
+    t.snap_to_bottom();
+    assert_eq!(t.dirty_count(), 4);
+    let f = delta(&mut t);
+    assert_eq!((t.viewport_offset(), t.is_follow_bottom(), shown(&f, 3), f.cursor_row), (0, true, "13".to_string(), 3));
+    t.scroll_viewport(i64::MIN);
+    t.scroll_viewport(i64::MAX);
+    assert_eq!(t.viewport_offset(), 10);
+    feed(&mut t, "\x1b[3J");
+    assert_eq!((t.scrollback_len(), t.viewport_offset(), t.is_follow_bottom()), (0, 0, true));
+}
+
+#[test]
+fn full_history_drops_the_oldest() {
+    let mut t = Terminal::new(10, 2, 5);
+    feed(&mut t, &counted(1, 21));
+    assert_eq!((t.scrollback_len(), t.extract_range_text(-5, 0, 1, 99)), (5, "14\n15\n16\n17\n18\n19\n20".to_string()));
+    t.scroll_viewport(4);
+    full(&mut t);
+    feed(&mut t, "\r\n21");
+    assert_eq!((t.viewport_offset(), delta(&mut t).lines.len(), shown(&full(&mut t), 0)), (5, 0, "15".to_string()));
+    feed(&mut t, "\r\n22");
+    assert_eq!((t.viewport_offset(), shown(&delta(&mut t), 0)), (5, "16".to_string()));
+    let mut none = Terminal::new(10, 2, 0);
+    feed(&mut none, "1\r\n2\r\n3");
+    assert_eq!((none.scrollback_len(), screen(&none)), (0, "2|3".to_string()));
+}
+
+// ---- resize ----
+
+#[test]
+fn resize_wraps_again_and_back() {
+    let text = "The quick brown fox\r\n中文字符中文字符\r\nend";
+    let mut t = Terminal::new(20, 4, 100);
+    feed(&mut t, text);
+    let before = t.extract_text(100);
+    for (c, r) in [(7, 4), (3, 2), (5, 9), (2, 1), (20, 4)] {
+        t.resize(c, r);
+        assert_eq!((t.cols(), t.rows(), t.is_follow_bottom(), t.dirty_count()), (c, r, true, r));
+        assert_eq!(t.extract_text(100), before, "{}x{}", c, r);
+        let f = full(&mut t);
+        assert_eq!((f.cols, f.rows, f.lines.len(), f.offset), (c, r, r, 0));
+    }
+    feed(&mut t, "!");
+    assert_eq!(t.extract_text(1), "end!");
+    assert_eq!(t.scrollback_len(), 0);
+}
+
+#[test]
+fn resize_keeps_the_cursor_with_its_text() {
+    let mut t = small("0123456789");
+    t.resize(5, 4);
+    feed(&mut t, "X");
+    assert_eq!(t.extract_text(9), "0123456789X");
+    t.resize(20, 4);
+    feed(&mut t, "Y");
+    assert_eq!(t.extract_text(9), "0123456789XY");
+    let mut t = small("$ ");
+    t.resize(5, 2);
+    feed(&mut t, "ls");
+    assert_eq!(t.extract_text(9), "$ ls");
+}
+
+#[test]
+fn resize_keeps_bottom_or_reading_place() {
+    let mut t = small(&counted(1, 21));
+    t.resize(10, 2);
+    assert_eq!((screen(&t), t.scrollback_len()), ("19|20".to_string(), 19));
+    t.resize(10, 6);
+    assert_eq!((screen(&t), t.scrollback_len()), ("15|16|17|18|19|20".to_string(), 15));
+    t.scroll_viewport(5);
+    let top = shown(&full(&mut t), 0);
+    for (c, r) in [(4, 6), (8, 3), (10, 5)] {
+        t.resize(c, r);
+        assert_eq!((shown(&full(&mut t), 0), t.is_follow_bottom()), (top.clone(), false));
+    }
+    // A cleared screen does not fill up from the history.
+    feed(&mut t, "\x1b[H\x1b[2J$");
+    t.resize(10, 8);
+    assert_eq!(screen(&t), "$|||||||");
+}
+
+#[test]
+fn resize_in_the_alternate_screen_keeps_the_primary() {
+    let mut t = small("0123456789abc\r\nx");
+    feed(&mut t, "\x1b[?1049h\x1b[4;1Hbottom");
+    t.resize(6, 2);
+    assert_eq!(screen(&t), "|bottom");
+    t.resize(10, 4);
+    feed(&mut t, "\x1b[?1049l!");
+    assert_eq!(t.extract_text(9), "0123456789abc\nx!");
+}
+
+/// Whatever the size, the lines stay the same.
+#[test]
+fn resizing_loses_no_text(words: Vec<u8>, sizes: Vec<(u8, u8)>) {
+    let mut t = Terminal::new(12, 4, 100000);
+    for w in &words {
+        match w % 5 {
+            0 => feed(&mut t, "\r\n"), 1 => feed(&mut t, "中文"), 2 => feed(&mut t, "e\u{301}"), _ => feed(&mut t, &format!("w{}", w))
+        };
+    }
+    let before = t.extract_text(100000);
+    for (c, r) in sizes {
+        t.resize(c as usize % 30 + 2, r as usize % 9 + 1);
+        assert_eq!(t.extract_text(100000), before);
+    }
+}
+
+// ---- text and search ----
+
+#[test]
+fn text_of_the_last_lines() {
+    let t = small("a\r\nlong line that wraps\r\n\r\nb  \r\n");
+    assert_eq!(t.extract_text(1), "b");
+    assert_eq!(t.extract_text(3), "long line that wraps\n\nb");
+    assert_eq!((t.extract_text(99), t.extract_text(0)), ("a\nlong line that wraps\n\nb".to_string(), String::new()));
+}
+
+#[test]
+fn text_of_a_range() {
+    let t = small("hello\r\n中文 ab\r\n0123456789XY");
+    assert_eq!(t.extract_range_text(0, 1, 0, 3), "el");
+    assert_eq!(t.extract_range_text(0, 3, 1, 2), "lo\n中");
+    assert_eq!(t.extract_range_text(1, 2, 0, 3), "lo\n中");
+    assert_eq!(t.extract_range_text(2, 8, 3, 1), "89X");
+    assert_eq!(t.extract_range_text(-50, 0, 0, 2), "he");
+    assert_eq!(t.extract_range_text(50, 0, 60, 2), "");
+}
+
+#[test]
+fn search_finds_all() {
+    let mut t = small("Foo bar\r\nx foo\r\n中foo\r\n12345678fOo9");
+    let hits = t.search("foo", false);
+    assert_eq!(hits.len(), 4);
+    let above = t.scrollback_len() as i64;
+    assert_eq!(hits[0], SearchMatch {
+        row: -above, col: 0, end_row: -above, end_col: 3
+    });
+    assert_eq!(hits[2], SearchMatch {
+        row: 2 - above, col: 2, end_row: 2 - above, end_col: 5
+    });
+    assert_eq!(hits[3], SearchMatch {
+        row: 3 - above, col: 8, end_row: 4 - above, end_col: 1
+    });
+    assert_eq!((t.search("foo", true).len(), t.search("", false).len(), t.search("nope", false).len()), (2, 0, 0));
+    feed(&mut t, "\r\nÄpfel aaaa");
+    assert_eq!((t.search("äPFEL", false).len(), t.search("aa", true).len()), (1, 2));
+}
+
+// ---- the frame, byte by byte ----
+
+#[test]
+fn frame_bytes() {
+    let mut t = Terminal::new(4, 2, 9);
+    feed(&mut t, "\x1b]2;T\x07a\x1b[1;38;2;1;2;3;44mb");
+    let want: Vec<u8> = vec![
+    0x43, 0x54, 0x52, 0x4d, 1, 0x01 | 0x04 | 0x08, 0x40, 0, 4, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 2, 0, 1, 0, 1, 0,
+    b's', b'1', b'T',
+    0, 0, 0, 2, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, b'a',
+    1, 0, 1, 0, 3, 2, 1, 2, 4, 0, 0, 1, 1, 0, 1, 0, b'b',
+    1, 0, 2, 0, 0,
+    ];
+    assert_eq!(t.encode_frame("s1", true), want);
+    assert_eq!(decode(&t.encode_frame("s1", true)).seq, 2);
+}
+
+#[test]
+fn trailing_spaces() {
+    let mut t = small("ab   \x1b[31m  \x1b[4m \x1b[0;41m  ");
+    let f = full(&mut t);
+    let runs: Vec<(usize, usize, &str)> = f.lines[0].runs.iter().map(|r| (r.col, r.count, r.text.as_str())).collect();
+    assert_eq!(runs, vec![(0, 2, "ab"), (7, 1, " "), (8, 2, "  ")]);
+}
+
+// ---- speed ----
+
+#[test]
+fn throughput() {
+    let data = sample(8 * 1024 * 1024);
+    let mut t = Terminal::new(120, 40, 10000);
+    let start = std::time::monotonic_ns();
+    let mut frames: usize = 0;
+    for part in data.chunks(65536) {
+        t.feed(part);
+        frames += t.encode_frame("bench", false).len();
+    }
+    let ns = std::time::monotonic_ns() - start;
+    let mb = data.len() as f64 / 1e6 / (ns as f64 / 1e9);
+    println!("throughput: {:.0} MB/s with a frame every 64 KiB ({} bytes of frames)", mb, frames);
+    let start = std::time::monotonic_ns();
+    let hits = t.search("package-1", false).len();
+    let search_ms = (std::time::monotonic_ns() - start) as f64 / 1e6;
+    let start = std::time::monotonic_ns();
+    t.resize(90, 40);
+    println!("search of {} rows: {:.1} ms, {} hits; new width: {:.1} ms", t.scrollback_len(), search_ms, hits, (std::time::monotonic_ns() - start) as f64 / 1e6);
+    // Far below what it does, so that only a real collapse fails here.
+    assert!(mb > 5.0, "{} MB/s", mb);
+}

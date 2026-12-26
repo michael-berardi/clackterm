@@ -1,0 +1,9 @@
+.DS_Store
+.clack-out/
+node_modules/
+/app/build/
+/app/web/dist/
+/web/dist/
+*.dmg
+*.zip
+/release/

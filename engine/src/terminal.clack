@@ -1,0 +1,879 @@
+// The terminal: screen, cursor, scrolling, printing, and what the user does with the viewport.
+
+use crate::cell:: {
+    is_combining, is_regional, wcwidth, Attrs, Cell, Graphemes, Row, BLANK
+};
+use crate::frame::View;
+use crate::links::Links;
+use crate::parser:: {
+    Action, Parser
+};
+use crate::scrollback::Scrollback;
+
+/// How long `CSI ? 2026 h` may hold back frames.
+pub const SYNC_LIMIT_MS: i64 = 150;
+/// Tables of links and long characters are swept when they reach this many entries, and then twice what is in use.
+const SWEEP_AT: usize = 1024;
+
+pub const MOUSE_OFF: u8 = 0;
+pub const MOUSE_X10: u8 = 1;
+pub const MOUSE_NORMAL: u8 = 2;
+pub const MOUSE_BUTTON: u8 = 3;
+pub const MOUSE_ANY: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Modes {
+    pub app_cursor: bool,
+    pub app_keypad: bool,
+    pub reverse_video: bool,
+    pub origin: bool,
+    pub autowrap: bool,
+    pub insert: bool,
+    pub newline: bool,
+    pub cursor_visible: bool,
+    /// 0 to 5, as in the CTRM header.
+    pub cursor_style: u8,
+    pub bracketed_paste: bool,
+    pub focus_events: bool,
+    /// 0 to 4, as in the CTRM header.
+    pub mouse_mode: u8,
+    pub mouse_sgr: bool,
+    pub mouse_utf8: bool,
+    pub alt_scroll: bool,
+    pub sync_output: bool,
+    pub color_scheme_updates: bool,
+    /// 0 to 2, as set by `CSI > 4 ; n m`.
+    pub modify_other_keys: u8,
+}
+
+impl Modes {
+    pub fn new() -> Modes {
+        Modes {
+            app_cursor: false,
+            app_keypad: false,
+            reverse_video: false,
+            origin: false,
+            autowrap: true,
+            insert: false,
+            newline: false,
+            cursor_visible: true,
+            cursor_style: 0,
+            bracketed_paste: false,
+            focus_events: false,
+            mouse_mode: MOUSE_OFF,
+            mouse_sgr: false,
+            mouse_utf8: false,
+            alt_scroll: true,
+            sync_output: false,
+            color_scheme_updates: false,
+            modify_other_keys: 0,
+        }
+    }
+}
+
+/// What a call of `feed` led to.
+#[derive(Clone, Debug)]
+pub struct FeedResult {
+    /// Answers for the program: write them to its terminal.
+    pub responses: Vec<u8>,
+    pub title_changed: bool,
+    pub bell: bool,
+    /// Something that a frame shows has changed since the last frame.
+    pub dirty: bool,
+    pub sync_active: bool,
+    /// Text that the program put on the clipboard with OSC 52.
+    pub clipboard_set: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Charset {
+    Ascii,
+    Graphics,
+    British,
+}
+
+/// Everything that DECSC keeps. `pen` is an empty cell in the current style.
+#[derive(Clone, Copy, Debug)]
+pub struct Cursor {
+    pub row: usize,
+    pub col: usize,
+    /// The last column is written, and the next character goes to the next line.
+    pub wrap_next: bool,
+    pub origin: bool,
+    pub pen: Cell,
+    pub g0: Charset,
+    pub g1: Charset,
+    pub shifted: bool,
+}
+
+impl Cursor {
+    pub fn new() -> Cursor {
+        Cursor {
+            row: 0,
+            col: 0,
+            wrap_next: false,
+            origin: false,
+            pen: BLANK,
+            g0: Charset::Ascii,
+            g1: Charset::Ascii,
+            shifted: false,
+        }
+    }
+
+    fn charset(&self) -> Charset {
+        if self.shifted {
+            self.g1
+        } else {
+            self.g0
+        }
+    }
+}
+
+pub struct Terminal {
+    pub (crate) cols: usize,
+    pub (crate) rows: usize,
+    /// The screen in use, and the other one of primary and alternate.
+    pub (crate) screen: Vec<Row>,
+    pub (crate) other: Vec<Row>,
+    pub (crate) alt: bool,
+    pub (crate) history: Scrollback,
+    pub (crate) graphemes: Graphemes,
+    pub (crate) links: Links,
+    sweep_at: usize,
+    pub (crate) parser: Parser,
+    pub (crate) cur: Cursor,
+    pub (crate) saved: Cursor,
+    pub (crate) other_saved: Cursor,
+    /// Scroll region, both rows included.
+    pub (crate) top: usize,
+    pub (crate) bottom: usize,
+    pub (crate) tabs: Vec<bool>,
+    pub (crate) modes: Modes,
+    pub (crate) keys: Vec<u8>,
+    pub (crate) other_keys: Vec<u8>,
+    pub (crate) title: String,
+    pub (crate) titles: Vec<String>,
+    pub (crate) cwd: String,
+    pub (crate) theme_bg: (u8, u8, u8),
+    pub (crate) theme_fg: (u8, u8, u8),
+    pub (crate) theme_dark: bool,
+    pub (crate) follow: bool,
+    pub (crate) offset: usize,
+    pub (crate) view: View,
+    pub (crate) out: Vec<u8>,
+    pub (crate) clipboard: Option<String>,
+    pub (crate) title_changed: bool,
+    pub (crate) bell: bool,
+    pub (crate) last_char: u32,
+    pub (crate) sync_since: i64,
+}
+
+fn blank_rows(rows: usize, cols: usize) -> Vec<Row> {
+    let mut v: Vec<Row> = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        v.push(Row::new(cols));
+    }
+    v
+}
+
+pub (crate) fn default_tabs(cols: usize) -> Vec<bool> {
+    let mut v: Vec<bool> = Vec::with_capacity(cols);
+    for c in 0..cols {
+        v.push(c % 8 == 0 && c > 0);
+    }
+    v
+}
+
+pub (crate) fn sane(n: usize, least: usize) -> usize {
+    if n < least {
+        least
+    } else if n > 4096 {
+        4096
+    } else {
+        n
+    }
+}
+
+/// DEC Special Graphics, 0x5f to 0x7e.
+fn graphics(b: u32) -> u32 {
+    match b {
+        0x5f => 0x20,
+        0x60 => 0x25c6,
+        0x61 => 0x2592,
+        0x62 => 0x2409,
+        0x63 => 0x240c,
+        0x64 => 0x240d,
+        0x65 => 0x240a,
+        0x66 => 0xb0,
+        0x67 => 0xb1,
+        0x68 => 0x2424,
+        0x69 => 0x240b,
+        0x6a => 0x2518,
+        0x6b => 0x2510,
+        0x6c => 0x250c,
+        0x6d => 0x2514,
+        0x6e => 0x253c,
+        0x6f => 0x23ba,
+        0x70 => 0x23bb,
+        0x71 => 0x2500,
+        0x72 => 0x23bc,
+        0x73 => 0x23bd,
+        0x74 => 0x251c,
+        0x75 => 0x2524,
+        0x76 => 0x2534,
+        0x77 => 0x252c,
+        0x78 => 0x2502,
+        0x79 => 0x2264,
+        0x7a => 0x2265,
+        0x7b => 0x3c0,
+        0x7c => 0x2260,
+        0x7d => 0xa3,
+        0x7e => 0xb7,
+        _ => b,
+    }
+}
+
+impl Terminal {
+    /// Sizes are kept between 2 x 1 and 4096 x 4096. `scrollback_limit` is in rows.
+    pub fn new(cols: usize, rows: usize, scrollback_limit: usize) -> Terminal {
+        let cols = sane(cols, 2);
+        let rows = sane(rows, 1);
+        Terminal {
+            cols: cols,
+            rows: rows,
+            screen: blank_rows(rows, cols),
+            other: blank_rows(rows, cols),
+            alt: false,
+            history: Scrollback::new(scrollback_limit),
+            graphemes: Graphemes::new(),
+            links: Links::new(),
+            sweep_at: SWEEP_AT,
+            parser: Parser::new(),
+            cur: Cursor::new(),
+            saved: Cursor::new(),
+            other_saved: Cursor::new(),
+            top: 0,
+            bottom: rows - 1,
+            tabs: default_tabs(cols),
+            modes: Modes::new(),
+            keys: Vec::new(),
+            other_keys: Vec::new(),
+            title: String::new(),
+            titles: Vec::new(),
+            cwd: String::new(),
+            theme_bg: (0, 0, 0),
+            theme_fg: (255, 255, 255),
+            theme_dark: true,
+            follow: true,
+            offset: 0,
+            view: View::new(rows),
+            out: Vec::new(),
+            clipboard: None,
+            title_changed: false,
+            bell: false,
+            last_char: 0,
+            sync_since: 0,
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.alt
+    }
+
+    pub fn is_follow_bottom(&self) -> bool {
+        self.follow
+    }
+
+    pub fn viewport_offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Rows above the screen. The alternate screen has none.
+    pub fn scrollback_len(&self) -> usize {
+        if self.alt {
+            0
+        } else {
+            self.history.len()
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// The folder the program named with OSC 7, or an empty text.
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn modes(&self) -> Modes {
+        self.modes
+    }
+
+    /// Row and column of the cursor on the live screen, from 0.
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.cur.row, self.cur.col)
+    }
+
+    /// The cell of the live screen.
+    pub fn cell(&self, row: usize, col: usize) -> Option<Cell> {
+        if row < self.rows && col < self.cols {
+            Some(self.screen[row].cells[col])
+        } else {
+            None
+        }
+    }
+
+    /// Kitty keyboard flags in use: 0, or 1 for unambiguous keys.
+    pub fn keyboard_flags(&self) -> u8 {
+        if self.keys.is_empty() {
+            0
+        } else {
+            self.keys[self.keys.len() - 1]
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> FeedResult {
+        self.expire_sync();
+        if self.links.len() + self.graphemes.len() >= self.sweep_at {
+            self.sweep();
+        }
+        self.title_changed = false;
+        self.bell = false;
+        let n = bytes.len();
+        let mut i: usize = 0;
+        while i < n {
+            if self.parser.idle() {
+                let mut j = i;
+                while j < n && bytes[j] >= 0x20 && bytes[j] < 0x7f {
+                    j += 1;
+                }
+                if j > i {
+                    self.print_ascii(&bytes[i..j]);
+                    i = j;
+                    continue;
+                }
+            }
+            match self.parser.step(bytes[i]) {
+                Action::None => {}
+                Action::Print(cp) => self.print(cp),
+                Action::Broken => {
+                    self.print(0xfffd);
+                    continue;
+                }
+                Action::Again => continue,
+                Action::Execute(b) => self.execute(b),
+                Action::Csi(b) => self.csi(b),
+                Action::Esc(b) => self.esc(b),
+                Action::Osc(bell) => self.osc(bell),
+            }
+            i += 1;
+        }
+        FeedResult {
+            responses: std::mem::take(&mut self.out),
+            title_changed: self.title_changed,
+            bell: self.bell,
+            dirty: self.is_dirty(),
+            sync_active: self.sync_active(),
+            clipboard_set: self.clipboard.take(),
+        }
+    }
+
+    /// Answers that did not come from `feed`, such as the news of another color scheme.
+    pub fn take_responses(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// The background that OSC 11 reports, and whether the theme is dark. A program that asked for it with mode 2031 is
+    /// told about a change: see `take_responses`.
+    pub fn set_theme_bg(&mut self, r: u8, g: u8, b: u8, is_dark: bool) {
+        let changed = self.theme_dark != is_dark;
+        self.theme_bg = (r, g, b);
+        self.theme_dark = is_dark;
+        self.theme_fg = if is_dark {
+            (255, 255, 255)
+        } else {
+            (0, 0, 0)
+        };
+        if changed && self.modes.color_scheme_updates {
+            self.report_color_scheme();
+        }
+    }
+
+    /// The foreground that OSC 10 and 12 report. Call it after `set_theme_bg`, which sets white or black.
+    pub fn set_theme_fg(&mut self, r: u8, g: u8, b: u8) {
+        self.theme_fg = (r, g, b);
+    }
+
+    // ---- synchronized output ----
+
+    fn sync_expired(&self) -> bool {
+        std::time::monotonic_ns() - self.sync_since >= SYNC_LIMIT_MS * 1_000_000
+    }
+
+    /// The program is in the middle of a frame, and its time is not up.
+    pub fn sync_active(&self) -> bool {
+        self.modes.sync_output && !self.sync_expired()
+    }
+
+    pub (crate) fn expire_sync(&mut self) {
+        if self.modes.sync_output && self.sync_expired() {
+            self.end_sync();
+        }
+    }
+
+    pub (crate) fn begin_sync(&mut self) {
+        self.expire_sync();
+        if !self.modes.sync_output {
+            // What was finished before stays ready to be sent while the next frame is drawn.
+            self.capture();
+            self.modes.sync_output = true;
+            self.sync_since = std::time::monotonic_ns();
+        }
+    }
+
+    pub (crate) fn end_sync(&mut self) {
+        if self.modes.sync_output {
+            self.modes.sync_output = false;
+            self.view.sync_flush = true;
+        }
+    }
+
+    // ---- viewport ----
+
+    /// Positive goes up into the history, negative down. Reaching the bottom follows new output again.
+    pub fn scroll_viewport(&mut self, delta_lines: i64) {
+        let up = delta_lines.unsigned_abs() as usize;
+        let to = if delta_lines >= 0 {
+            self.offset.saturating_add(up)
+        } else {
+            self.offset.saturating_sub(up)
+        };
+        self.scroll_to_offset(to);
+    }
+
+    pub fn snap_to_bottom(&mut self) {
+        self.scroll_to_offset(0);
+    }
+
+    /// `offset` rows up from the bottom.
+    pub fn scroll_to_offset(&mut self, offset: usize) {
+        let to = std::cmp::min(offset, self.scrollback_len());
+        self.follow = to == 0;
+        if to != self.offset {
+            self.offset = to;
+            self.view.touch_all();
+            // Nothing of a half-drawn screen is in sight, so there is no reason to wait.
+            if to >= self.rows && self.modes.sync_output {
+                self.capture();
+            }
+        }
+    }
+
+    // ---- drawing ----
+
+    /// Row `r` of the live screen changed.
+    pub (crate) fn mark(&mut self, r: usize) {
+        self.view.touch(r + self.offset);
+    }
+
+    pub (crate) fn mark_rows(&mut self, from: usize, to: usize) {
+        for r in from..to {
+            self.mark(r);
+        }
+    }
+
+    pub (crate) fn erased(&self) -> Cell {
+        Cell::erased(self.cur.pen.bg)
+    }
+
+    /// If a wide character lies across the left edge of column `c`, both halves of it go.
+    pub (crate) fn split_wide(&mut self, r: usize, c: usize) {
+        let row = &mut self.screen[r];
+        if c > 0 && c < row.cells.len() && row.cells[c].is_spacer() {
+            let empty = Cell::erased(row.cells[c].bg);
+            row.cells[c - 1] = empty;
+            row.cells[c] = empty;
+        }
+    }
+
+    /// Clears columns `from` up to `to` of row `r`.
+    pub (crate) fn erase(&mut self, r: usize, from: usize, to: usize) {
+        self.split_wide(r, from);
+        self.split_wide(r, to);
+        let empty = self.erased();
+        self.screen[r].cells[from..to].fill(empty);
+        self.mark(r);
+    }
+
+    pub (crate) fn clear_row(&mut self, r: usize) {
+        let empty = self.erased();
+        self.screen[r].clear(empty);
+        self.mark(r);
+    }
+
+    /// Moves the rows from `top` to `bottom` up by one. Off the top of the primary screen they go into the history.
+    pub (crate) fn scroll_up(&mut self, top: usize, bottom: usize, keep: bool) {
+        let keeps = keep && top == 0 && !self.alt && self.history.limit() > 0;
+        if keeps {
+            let row = &self.screen[0];
+            let dropped = self.history.push(&row.cells, row.wrapped, &self.graphemes);
+            if self.offset > 0 {
+                if dropped && self.offset == self.history.len() {
+                    // The row at the top of the viewport is gone.
+                    self.view.touch_all();
+                } else {
+                    self.offset += 1;
+                }
+            }
+        }
+        let empty = self.erased();
+        let mut row = self.screen.remove(top);
+        row.clear(empty);
+        self.screen.insert(bottom, row);
+        if keeps && self.offset > 0 {
+            // What the user reads stays where it is. Only the new row and those under the region moved.
+            self.mark_rows(bottom, self.rows);
+        } else if top == 0 && bottom + 1 == self.rows && self.offset == 0 {
+            self.view.touch_all();
+        } else {
+            self.mark_rows(top, bottom + 1);
+        }
+    }
+
+    pub (crate) fn scroll_down(&mut self, top: usize, bottom: usize) {
+        let empty = self.erased();
+        let mut row = self.screen.remove(bottom);
+        row.clear(empty);
+        self.screen.insert(top, row);
+        self.mark_rows(top, bottom + 1);
+    }
+
+    /// IND: down one row, scrolling at the bottom of the region.
+    pub (crate) fn index(&mut self) {
+        self.cur.wrap_next = false;
+        if self.cur.row == self.bottom {
+            self.scroll_up(self.top, self.bottom, true);
+        } else if self.cur.row + 1 < self.rows {
+            self.cur.row += 1;
+        }
+    }
+
+    pub (crate) fn reverse_index(&mut self) {
+        self.cur.wrap_next = false;
+        if self.cur.row == self.top {
+            self.scroll_down(self.top, self.bottom);
+        } else if self.cur.row > 0 {
+            self.cur.row -= 1;
+        }
+    }
+
+    fn wrap(&mut self) {
+        self.index();
+        self.cur.col = 0;
+        self.screen[self.cur.row].wrapped = true;
+    }
+
+    fn print_ascii(&mut self, text: &[u8]) {
+        if self.modes.insert || self.cur.charset() != Charset::Ascii {
+            for b in text {
+                self.print(*b as u32);
+            }
+            return;
+        }
+        let n = text.len();
+        let mut i: usize = 0;
+        while i < n {
+            if self.cur.wrap_next {
+                if self.modes.autowrap {
+                    self.wrap();
+                } else {
+                    // Without autowrap everything lands in the last column, and the last character stays.
+                    i = n - 1;
+                }
+            }
+            let col = self.cur.col;
+            let take = std::cmp::min(n - i, self.cols - col);
+            let r = self.cur.row;
+            self.split_wide(r, col);
+            self.split_wide(r, col + take);
+            let pen = self.cur.pen;
+            let part = &text[i..i + take];
+            let cells = &mut self.screen[r].cells[col..col + take];
+            for k in 0..take {
+                cells[k] = Cell {
+                    ch: part[k] as u32, fg: pen.fg, bg: pen.bg, attrs: pen.attrs, link: pen.link
+                };
+            }
+            self.mark(r);
+            i += take;
+            if col + take >= self.cols {
+                self.cur.col = self.cols - 1;
+                self.cur.wrap_next = true;
+            } else {
+                self.cur.col = col + take;
+            }
+        }
+        self.last_char = text[n - 1] as u32;
+    }
+
+    pub (crate) fn print(&mut self, cp: u32) {
+        let mut cp = cp;
+        if cp < 0x80 {
+            match self.cur.charset() {
+                Charset::Ascii => {}
+                Charset::Graphics => cp = graphics(cp),
+                Charset::British => {
+                    if cp == 0x23 {
+                        cp = 0xa3;
+                    }
+                }
+            }
+        }
+        let width = wcwidth(cp);
+        if width == 0 {
+            if is_combining(cp) {
+                self.combine(cp);
+            }
+            return;
+        }
+        if is_regional(cp) && self.pair_flag(cp) {
+            return;
+        }
+        self.last_char = cp;
+        if self.cur.wrap_next && self.modes.autowrap {
+            self.wrap();
+        }
+        if self.cur.col + width > self.cols {
+            if !self.modes.autowrap {
+                return;
+            }
+            // A wide character does not fit into the last column.
+            self.erase(self.cur.row, self.cur.col, self.cols);
+            self.wrap();
+        }
+        let r = self.cur.row;
+        let c = self.cur.col;
+        if self.modes.insert {
+            self.insert_blanks(width);
+        }
+        self.split_wide(r, c);
+        self.split_wide(r, c + width);
+        let cell = Cell {
+            ch: cp,..self.cur.pen
+        };
+        if width == 2 {
+            self.screen[r].cells[c] = cell.as_wide();
+            self.screen[r].cells[c + 1] = cell.as_spacer();
+        } else {
+            self.screen[r].cells[c] = cell;
+        }
+        self.mark(r);
+        self.advance(width);
+    }
+
+    fn advance(&mut self, width: usize) {
+        if self.cur.col + width >= self.cols {
+            self.cur.col = self.cols - 1;
+            self.cur.wrap_next = true;
+        } else {
+            self.cur.col += width;
+        }
+    }
+
+    /// Column of the character that was printed last, if it is on this row.
+    fn before_cursor(&self) -> Option<usize> {
+        let mut c = self.cur.col;
+        if !self.cur.wrap_next {
+            if c == 0 {
+                return None;
+            }
+            c -= 1;
+        }
+        if c > 0 && self.screen[self.cur.row].cells[c].is_spacer() {
+            c -= 1;
+        }
+        Some(c)
+    }
+
+    fn combine(&mut self, cp: u32) {
+        if let Some(c) = self.before_cursor() {
+            let r = self.cur.row;
+            let ch = self.screen[r].cells[c].ch;
+            self.screen[r].cells[c].ch = self.graphemes.extend(ch, cp);
+            self.mark(r);
+        }
+    }
+
+    /// Two regional indicators are one flag. It takes the two columns that they would take.
+    fn pair_flag(&mut self, cp: u32) -> bool {
+        if self.cur.wrap_next || self.modes.insert {
+            return false;
+        }
+        let r = self.cur.row;
+        if let Some(c) = self.before_cursor() {
+            let first = self.screen[r].cells[c];
+            if is_regional(first.ch) && c + 1 == self.cur.col {
+                self.split_wide(r, c + 2);
+                let flag = Cell {
+                    ch: self.graphemes.extend(first.ch, cp),..first
+                };
+                self.screen[r].cells[c] = flag.as_wide();
+                self.screen[r].cells[c + 1] = flag.as_spacer();
+                self.mark(r);
+                self.advance(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub (crate) fn insert_blanks(&mut self, n: usize) {
+        let r = self.cur.row;
+        let c = self.cur.col;
+        let n = std::cmp::min(n, self.cols - c);
+        self.split_wide(r, c);
+        self.split_wide(r, self.cols - n);
+        let empty = self.erased();
+        let cells = &mut self.screen[r].cells;
+        cells.copy_within(c..self.cols - n, c + n);
+        cells[c..c + n].fill(empty);
+        self.mark(r);
+    }
+
+    pub (crate) fn delete_chars(&mut self, n: usize) {
+        let r = self.cur.row;
+        let c = self.cur.col;
+        let n = std::cmp::min(n, self.cols - c);
+        self.split_wide(r, c);
+        self.split_wide(r, c + n);
+        let empty = self.erased();
+        let cells = &mut self.screen[r].cells;
+        cells.copy_within(c + n..self.cols, c);
+        cells[self.cols - n..self.cols].fill(empty);
+        self.mark(r);
+    }
+
+    // ---- screens ----
+
+    /// Goes to the other screen. The cursor stays where it is.
+    pub (crate) fn use_alt(&mut self, alt: bool) {
+        if self.alt == alt {
+            return;
+        }
+        self.offset = 0;
+        self.follow = true;
+        self.alt = alt;
+        std::mem::swap(&mut self.screen, &mut self.other);
+        std::mem::swap(&mut self.saved, &mut self.other_saved);
+        std::mem::swap(&mut self.keys, &mut self.other_keys);
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.cur.wrap_next = false;
+        self.view.touch_all();
+    }
+
+    pub (crate) fn clear_screen(&mut self) {
+        for r in 0..self.rows {
+            self.clear_row(r);
+        }
+    }
+
+    pub (crate) fn clear_history(&mut self) {
+        self.history.clear();
+        if self.offset > 0 {
+            self.offset = 0;
+            self.view.touch_all();
+        }
+        self.follow = true;
+    }
+
+    pub (crate) fn save_cursor(&mut self) {
+        self.cur.origin = self.modes.origin;
+        self.saved = self.cur;
+    }
+
+    pub (crate) fn restore_cursor(&mut self) {
+        self.cur = self.saved;
+        self.modes.origin = self.cur.origin;
+        self.cur.row = std::cmp::min(self.cur.row, self.rows - 1);
+        self.cur.col = std::cmp::min(self.cur.col, self.cols - 1);
+    }
+
+    /// RIS: everything as new, except the size, the theme and what waits to be sent.
+    pub (crate) fn reset(&mut self) {
+        self.end_sync();
+        self.use_alt(false);
+        self.cur = Cursor::new();
+        self.saved = Cursor::new();
+        self.other_saved = Cursor::new();
+        self.modes = Modes::new();
+        self.keys.clear();
+        self.other_keys.clear();
+        self.titles.clear();
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.tabs = default_tabs(self.cols);
+        self.last_char = 0;
+        self.clear_history();
+        self.clear_screen();
+        for row in self.other.iter_mut() {
+            row.clear(BLANK);
+        }
+    }
+
+    // ---- upkeep ----
+
+    /// Forgets links and long characters that no cell uses any more.
+    fn sweep(&mut self) {
+        let mut links = self.links.unused();
+        let mut texts = vec![true; self.graphemes.capacity()];
+        for screen in [&self.screen, &self.other] {
+            for row in screen {
+                for cell in &row.cells {
+                    if cell.link != 0 {
+                        links[cell.link as usize] = false;
+                    }
+                    if cell.is_cluster() {
+                        texts[cell.cluster()] = false;
+                    }
+                }
+            }
+        }
+        for link in [self.cur.pen.link, self.saved.pen.link, self.other_saved.pen.link] {
+            links[link as usize] = false;
+        }
+        for i in 0..self.history.len() {
+            crate::cell::mark_links(self.history.row(i), &mut links);
+        }
+        self.links.free(&links);
+        self.graphemes.free(&texts);
+        self.sweep_at = std::cmp::max(SWEEP_AT, 2 * (self.links.len() + self.graphemes.len()));
+    }
+}
+
+pub (crate) fn pen_with(pen: Cell, on: u16, off: u16) -> Cell {
+    Cell {
+        attrs: (pen.attrs & !off) | on,..pen
+    }
+}
+
+pub (crate) fn pen_link(pen: Cell, link: u16) -> Cell {
+    if link == 0 {
+        Cell {
+            link: 0,..pen_with(pen, 0, Attrs::HAS_HYPERLINK)
+        }
+    } else {
+        Cell {
+            link: link,..pen_with(pen, Attrs::HAS_HYPERLINK, 0)
+        }
+    }
+}

@@ -1,0 +1,26 @@
+//! ClackTerm engine: bytes of a program in, CTRM frames, text and answers out.
+
+mod benches;
+mod cell;
+mod control;
+mod frame;
+mod links;
+mod osc;
+mod parser;
+mod resize;
+mod scrollback;
+mod terminal;
+mod text;
+mod width;
+
+pub use cell:: {
+    Attrs, Cell, Color
+};
+pub use terminal:: {
+    FeedResult, Modes, Terminal
+};
+pub use text::SearchMatch;
+pub use width::wcwidth;
+
+#[cfg(test)]
+mod tests;

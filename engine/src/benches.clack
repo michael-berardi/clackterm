@@ -1,0 +1,25 @@
+// `clack bench`, and the input of the throughput test.
+
+use crate::terminal::Terminal;
+
+/// What a build log, a colored listing and a full-screen program write.
+pub fn sample(size: usize) -> Vec<u8> {
+    let mut s = String::new();
+    let mut i: usize = 0;
+    while s.len() < size {
+        s.push_str(&format!("\x1b[32m   Compiling\x1b[0m package-{} v1.{}.0 (/Users/someone/dev/project/crates/package)\r\n", i, i % 10));
+        s.push_str(&format!("-rw-r--r--  1 user  staff  \x1b[1;34m{:>8}\x1b[0m Dec 26 03:30 \x1b[38;5;{}mfile-{}.txt\x1b[m\r\n", i * 37, i % 256, i));
+        s.push_str(&format!("\x1b[38;2;{};120;200m│\x1b[39m some text in a box ─── 中文 ✓ \x1b[48;5;236m padded \x1b[49m\x1b[K\r\n", i % 256));
+        s.push_str("plain output that goes on for a while without any styles at all, as most of it does, to the end of the line\r\n");
+        i += 1;
+    }
+    s.into_bytes()
+}
+
+#[bench]
+fn feeds_1_mib() -> usize {
+    let data = sample(1024 * 1024);
+    let mut t = Terminal::new(120, 40, 10000);
+    t.feed(std::hint::black_box(&data));
+    t.scrollback_len()
+}

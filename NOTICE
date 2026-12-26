@@ -1,0 +1,22 @@
+ClackTerm
+Copyright 2026 Pareto Cybernetics
+https://paretocybernetics.com
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The app is built with, and contains compiled code of:
+
+  Bezel    Copyright 2026 Pareto Cybernetics, Apache-2.0
+           https://github.com/michael-berardi/bezel
+  Clack    runtime, standard library and the pty package,
+           Copyright 2026 Pareto Cybernetics, Apache-2.0
+           https://github.com/michael-berardi/clack
+           Clack is derived from Rattle, Copyright 2026 Anthropic PBC,
+           Apache-2.0, https://github.com/anthropics/rattle
+
+It links against, but does not include, these parts of macOS:
+
+  AppKit, WebKit (WKWebView), JavaScriptCore - Apple Inc.
+
+esbuild and TypeScript are used to build and check the page. Neither is part of
+the app.

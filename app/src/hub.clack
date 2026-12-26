@@ -1,0 +1,278 @@
+// All sessions, and the one thread that paints them. A single painter keeps the frames of a session in order.
+
+use std::sync::atomic:: {
+    AtomicU64, Ordering
+};
+use std::sync:: {
+    Arc, Condvar, Mutex
+};
+use std::time::Duration;
+use crate::session:: {
+    Session, Start
+};
+use clackterm::Terminal;
+
+const MS: i64 = 1000000;
+/// The first output after a pause is painted at once, more of it at this pace.
+const FRAME_NS: i64 = 8 * MS;
+/// Hidden tabs only need their title and bell.
+const HIDDEN_FRAME_NS: i64 = 250 * MS;
+/// While a program draws a synchronized picture (DEC mode 2026).
+const SYNC_POLL_NS: i64 = 10 * MS;
+const SCROLLBACK: usize = 10000;
+const MAX_SESSIONS: usize = 256;
+
+pub enum Event {
+    /// A CTRM frame.
+    Frame(Vec<u8>),
+    /// Name and JSON.
+    Message(String, String),
+}
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub bg: (u8, u8, u8),
+    pub fg: (u8, u8, u8),
+    pub dark: bool,
+}
+
+impl Theme {
+    pub fn apply(&self, term: &mut Terminal) {
+        term.set_theme_bg(self.bg.0, self.bg.1, self.bg.2, self.dark);
+        term.set_theme_fg(self.fg.0, self.fg.1, self.fg.2);
+    }
+}
+
+pub struct Hub {
+    sessions: Mutex<Vec<Arc<Session>>>,
+    theme: Mutex<Theme>,
+    next_id: AtomicU64,
+    woken: Mutex<bool>,
+    bell: Condvar,
+    emit: Box<dyn Fn(Event) + Send + Sync>,
+}
+
+impl Hub {
+    pub fn start(emit: Box<dyn Fn(Event) + Send + Sync>) -> Arc<Hub> {
+        let hub = Arc::new(Hub {
+            sessions: Mutex::new(Vec::new()),
+            theme: Mutex::new(Theme {
+                bg: (0, 0, 0), fg: (236, 236, 240), dark: true
+            }),
+            next_id: AtomicU64::new(1),
+            woken: Mutex::new(false),
+            bell: Condvar::new(),
+            emit: emit,
+        });
+        let painter = hub.clone();
+        std::thread::spawn(move || painter.paint_forever());
+        hub
+    }
+
+    pub fn theme(&self) -> Theme {
+        *self.theme.lock().unwrap()
+    }
+
+    pub fn set_theme(&self, theme: Theme) {
+        *self.theme.lock().unwrap() = theme;
+        for s in &self.all() {
+            let news = {
+                let mut term = s.term.lock().unwrap();
+                theme.apply(&mut term);
+                term.take_responses()
+            };
+            if !news.is_empty() {
+                s.send(news);
+            }
+        }
+    }
+
+    pub fn all(&self) -> Vec<Arc<Session>> {
+        self.sessions.lock().unwrap().clone()
+    }
+
+    pub fn find(&self, id: &str) -> Result<Arc<Session>, String> {
+        for s in &self.all() {
+            if s.id == id && !s.closing.load(Ordering::SeqCst) {
+                return Ok(s.clone());
+            }
+        }
+        Err(format!("no terminal '{}'", id))
+    }
+
+    /// An empty `shell` is the user's own, as a login shell. A folder that is gone gives way to the home folder.
+    pub fn open(self: &Arc<Hub>, shell: &str, args: Vec<String>, cwd: &str, cols: usize, rows: usize) -> Result<Arc<Session>, String> {
+        if self.all().len() >= MAX_SESSIONS {
+            return Err(format!("{} terminals are open; close one first", MAX_SESSIONS));
+        }
+        let mut program = shell.to_string();
+        let mut args = args;
+        if program.is_empty() {
+            program = std::env::var("SHELL").unwrap_or_default();
+            if !program.starts_with("/") || !std::path::Path::new(&program).is_file() {
+                program = "/bin/zsh".to_string();
+            }
+            args = vec!["-l".to_string()];
+        }
+        let mut folder = cwd.to_string();
+        if !std::path::Path::new(&folder).is_dir() {
+            folder = std::env::var("HOME").unwrap_or_default();
+            if !std::path::Path::new(&folder).is_dir() {
+                folder = "/".to_string();
+            }
+        }
+        let session = Session::start(self, &Start {
+            id: format!("t{}", self.next_id.fetch_add(1, Ordering::SeqCst)),
+            shell: program,
+            args: args,
+            cwd: folder,
+            cols: cols,
+            rows: rows,
+            scrollback: SCROLLBACK,
+        })?;
+        self.sessions.lock().unwrap().push(session.clone());
+        self.wake();
+        Ok(session)
+    }
+
+    /// Returns at once. What ignores the hang-up is killed after half a second.
+    pub fn close(&self, session: &Arc<Session>) {
+        session.hang_up();
+        let s = session.clone();
+        std::thread::spawn(move || {
+            if !ended_within(&vec![s.clone()], 500) {
+                s.kill();
+            }
+        });
+    }
+
+    /// Ends every shell and waits for it, at most a second.
+    pub fn shutdown(&self) {
+        let all = self.all();
+        for s in &all {
+            s.hang_up();
+        }
+        if !ended_within(&all, 500) {
+            for s in &all {
+                if !s.has_ended() {
+                    s.kill();
+                }
+            }
+            ended_within(&all, 500);
+        }
+    }
+
+    pub fn clipboard(&self, id: &str, text: &str) {
+        let json = serde_json::json!({ "id": id, "text": text });
+        (self.emit)(Event::Message("terminal-clipboard".to_string(), json.to_string()));
+    }
+
+    pub fn wants_paint(&self, s: &Session) {
+        if !s.pending.swap(true, Ordering::SeqCst) {
+            self.wake();
+        }
+    }
+
+    pub fn wake(&self) {
+        *self.woken.lock().unwrap() = true;
+        self.bell.notify_one();
+    }
+
+    fn paint_forever(&self) {
+        loop {
+            let wait = self.paint_due();
+            let mut woken = self.woken.lock().unwrap();
+            if !*woken {
+                if wait < 0 {
+                    woken = self.bell.wait(woken).unwrap();
+                } else {
+                    woken = self.bell.wait_timeout(woken, Duration::from_nanos(wait as u64)).unwrap().0;
+                }
+            }
+            *woken = false;
+        }
+    }
+
+    // Paints what is due. The result is the time until the next one is, or -1.
+    fn paint_due(&self) -> i64 {
+        let mut wait: i64 = -1;
+        let mut gone = false;
+        for s in &self.all() {
+            let ended = s.has_ended();
+            let closing = s.closing.load(Ordering::SeqCst);
+            if s.pending.load(Ordering::SeqCst) && !closing {
+                let pace = if s.visible.load(Ordering::SeqCst) || ended {
+                    FRAME_NS
+                } else {
+                    HIDDEN_FRAME_NS
+                };
+                let now = std::time::monotonic_ns();
+                let mut left = s.painted_ns.load(Ordering::SeqCst) + pace - now;
+                if left <= 0 {
+                    left = self.paint(s, now);
+                }
+                if left > 0 {
+                    wait = if wait < 0 || left < wait {
+                        left
+                    } else {
+                        wait
+                    };
+                    continue;
+                }
+            }
+            if ended {
+                gone = true;
+                if !closing {
+                    let ran = (std::time::monotonic_ns() - s.started_ns) / MS;
+                    let json = serde_json::json!({ "id": s.id.clone(), "code": s.exit_code.load(Ordering::SeqCst), "ranMs": ran });
+                    (self.emit)(Event::Message("terminal-exit".to_string(), json.to_string()));
+                    s.closing.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        if gone {
+            self.sessions.lock().unwrap().retain(|s| !(s.has_ended() && s.closing.load(Ordering::SeqCst)));
+        }
+        wait
+    }
+
+    // Time until it has to be looked at again, or 0.
+    fn paint(&self, s: &Session, now: i64) -> i64 {
+        // Before the engine is read: output that comes later asks again.
+        s.pending.store(false, Ordering::SeqCst);
+        let mut frame: Vec<u8> = Vec::new();
+        let mut again = false;
+        {
+            let mut term = s.term.lock().unwrap();
+            let full = s.full.swap(false, Ordering::SeqCst);
+            if full || term.has_ready_frame() {
+                frame = term.encode_frame(&s.id, full);
+            }
+            if term.sync_active() {
+                again = true;
+            }
+        }
+        if !frame.is_empty() {
+            s.painted_ns.store(now, Ordering::SeqCst);
+            (self.emit)(Event::Frame(frame));
+        }
+        if again {
+            s.pending.store(true, Ordering::SeqCst);
+            return SYNC_POLL_NS;
+        }
+        0
+    }
+}
+
+fn ended_within(all: &Vec<Arc<Session>>, ms: i64) -> bool {
+    let until = std::time::monotonic_ns() + ms * MS;
+    loop {
+        if all.iter().all(|s| s.has_ended()) {
+            return true;
+        }
+        if std::time::monotonic_ns() >= until {
+            return false;
+        }
+        std::time::sleep_ms(5);
+    }
+}

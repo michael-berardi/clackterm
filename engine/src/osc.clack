@@ -1,0 +1,125 @@
+// Operating system commands: title, folder, links, clipboard and theme colors.
+
+use crate::terminal:: {
+    pen_link, Terminal
+};
+
+const MAX_TITLE: usize = 4096;
+const MAX_URL: usize = 8192;
+
+/// At most `max` bytes of the text, without control characters.
+fn tidy(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn percent_decoded(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let high = (b[i + 1] as char).to_digit(16);
+            let low = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (high, low) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+impl Terminal {
+    pub (crate) fn set_title(&mut self, title: &str) {
+        let title = tidy(title, MAX_TITLE);
+        if title != self.title {
+            self.title = title;
+            self.title_changed = true;
+            self.view.title = true;
+        }
+    }
+
+    pub (crate) fn osc(&mut self, bell: bool) {
+        let text = String::from_utf8_lossy(&self.parser.osc).to_string();
+        self.parser.osc = Vec::new();
+        let (number, rest) = match text.split_once(";") {
+            Some((n, r)) => (n.to_string(), r.to_string()),
+            None => (text.clone(), String::new()),
+        };
+        match number.as_str() {
+            // 1 names the icon only. There is none, and no one asks for it.
+            "0" | "2" => self.set_title(&rest),
+            "7" => self.set_cwd(&rest),
+            "8" => {
+                if let Some((_, url)) = rest.split_once(";") {
+                    let link = if url.len() <= MAX_URL {
+                        self.links.intern(&tidy(url, MAX_URL))
+                    } else {
+                        0
+                    };
+                    self.cur.pen = pen_link(self.cur.pen, link);
+                }
+            }
+            "10" | "11" | "12" => {
+                // `OSC 10 ; ? ; ?` asks for 10 and 11.
+                let mut which: u32 = number.parse::<u32>().unwrap_or(0);
+                for part in rest.split(";") {
+                    if part == "?" && which <= 12 {
+                        self.report_color(which, bell);
+                    }
+                    which += 1;
+                }
+            }
+            "52" => {
+                if let Some((_, data)) = rest.split_once(";") {
+                    // A program can set the clipboard. Reading it (`?`) gets no answer: it may hold a password.
+                    if data != "?" {
+                        if let Ok(bytes) = std::encoding::base64::decode(&data) {
+                            self.clipboard = Some(String::from_utf8_lossy(&bytes).to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_cwd(&mut self, url: &str) {
+        let path = match url.strip_prefix("file://") {
+            Some(rest) => match rest.find('/') {
+                Some(at) => percent_decoded(&rest[at..]),
+                None => return,
+            },
+            None => percent_decoded(url),
+        };
+        self.cwd = tidy(&path, MAX_URL);
+    }
+
+    fn report_color(&mut self, which: u32, bell: bool) {
+        let (r, g, b) = if which == 11 {
+            self.theme_bg
+        } else {
+            self.theme_fg
+        };
+        let end = if bell {
+            "\x07"
+        } else {
+            "\x1b\\"
+        };
+        let text = format!("\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}", which, r, r, g, g, b, b, end);
+        self.reply(&text);
+    }
+}

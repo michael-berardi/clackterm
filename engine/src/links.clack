@@ -1,0 +1,68 @@
+// Addresses of hyperlinks (OSC 8), each kept once. Cells hold their number; 0 is no link.
+
+use std::collections::HashMap;
+
+const MAX_LINKS: usize = 65535;
+
+pub struct Links {
+    urls: Vec<String>,
+    index: HashMap<String, u16>,
+    spare: Vec<u16>,
+}
+
+impl Links {
+    pub fn new() -> Links {
+        Links {
+            urls: vec![String::new()], index: HashMap::new(), spare: Vec::new()
+        }
+    }
+
+    /// Links in use.
+    pub fn len(&self) -> usize {
+        self.urls.len() - 1 - self.spare.len()
+    }
+
+    pub fn url(&self, link: u16) -> &str {
+        &self.urls[link as usize]
+    }
+
+    /// 0 if there are too many.
+    pub fn intern(&mut self, url: &str) -> u16 {
+        if url.is_empty() {
+            return 0;
+        }
+        if let Some(n) = self.index.get(url) {
+            return *n;
+        }
+        let n = match self.spare.pop() {
+            Some(n) => {
+                self.urls[n as usize] = url.to_string();
+                n
+            }
+            None => {
+                if self.urls.len() > MAX_LINKS {
+                    return 0;
+                }
+                self.urls.push(url.to_string());
+                (self.urls.len() - 1) as u16
+            }
+        };
+        self.index.insert(url.to_string(), n);
+        n
+    }
+
+    /// One `true` for each number, to be cleared for those in use.
+    pub fn unused(&self) -> Vec<bool> {
+        vec![true; self.urls.len()]
+    }
+
+    pub fn free(&mut self, unused: &[bool]) {
+        for n in 1..self.urls.len() {
+            if unused[n] && !self.urls[n].is_empty() {
+                let url = std::mem::take(&mut self.urls[n]);
+                self.index.remove(&url);
+                self.spare.push(n as u16);
+            }
+        }
+    }
+}

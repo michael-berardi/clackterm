@@ -1,0 +1,7 @@
+[package]
+name = "clackterm"
+version = "0.1.0"
+description = "Terminal emulator engine: VT/xterm parser, screen, scrollback, search and CTRM binary frames."
+entry = "src/lib.clack"
+
+[dependencies]

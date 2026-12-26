@@ -1,0 +1,305 @@
+// Reading the terminal: text, search and links.
+//
+// Rows are numbered from the top of the live screen: 0 is its first row, -1 the newest row of the scrollback. A row `v`
+// of the viewport is `v - viewport_offset`.
+
+use crate::cell:: {
+    get_u16, next_run, packed_wrapped, run_link, to_char, utf8_at, PACKED_HEAD, RUN_HEAD
+};
+use crate::terminal::Terminal;
+
+/// Where a search found something. `end_col` is the column behind the last character, on row `end_row`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SearchMatch {
+    pub row: i64,
+    pub col: usize,
+    pub end_row: i64,
+    pub end_col: usize,
+}
+
+/// A character and the column it is in. Longer characters have one entry for each code point.
+struct Letter {
+    ch: u32,
+    row: usize,
+    col: usize,
+    width: usize,
+}
+
+impl Terminal {
+    // Rows in one list from here on: scrollback first, then the screen.
+    fn total_rows(&self) -> usize {
+        self.scrollback_len() + self.rows
+    }
+
+    fn goes_on(&self, at: usize) -> bool {
+        let above = self.scrollback_len();
+        if at < above {
+            packed_wrapped(self.history.row(at))
+        } else {
+            at < above + self.rows && self.screen[at - above].wrapped
+        }
+    }
+
+    /// Adds the letters of row `at`. Empty columns before the last letter are spaces.
+    fn letters(&self, at: usize, out: &mut Vec<Letter>) {
+        let above = self.scrollback_len();
+        let mut next: usize = 0;
+        if at < above {
+            let row = self.history.row(at);
+            let mut run = PACKED_HEAD;
+            while run < row.len() {
+                let start = get_u16(row, run);
+                fill_gap(out, at, next, start);
+                let columns = get_u16(row, run + 2);
+                let from = run + RUN_HEAD;
+                let end = from + get_u16(row, run + 14);
+                let alone = row[end + 2] == 1;
+                let mut i = from;
+                let mut col = start;
+                while i < end {
+                    let (ch, size) = utf8_at(row, i);
+                    out.push(Letter {
+                        ch: ch, row: at, col: col, width: if alone {
+                            columns
+                        } else {
+                            1
+                        }
+                    });
+                    if !alone {
+                        col += 1;
+                    }
+                    i += size;
+                }
+                next = start + columns;
+                run = next_run(row, run);
+            }
+            return;
+        }
+        let row = &self.screen[at - above];
+        for col in 0..row.used() {
+            let cell = row.cells[col];
+            if cell.is_spacer() {
+                continue;
+            }
+            if cell.is_cluster() {
+                for c in self.graphemes.text(cell.ch).chars() {
+                    out.push(Letter {
+                        ch: c as u32, row: at, col: col, width: cell.width()
+                    });
+                }
+            } else {
+                out.push(Letter {
+                    ch: cell.ch, row: at, col: col, width: cell.width()
+                });
+            }
+        }
+    }
+
+    /// Letters of the rows from `from` that make one line, and the row after them.
+    fn line(&self, from: usize, out: &mut Vec<Letter>) -> usize {
+        let total = self.total_rows();
+        let mut at = from;
+        self.letters(at, out);
+        while at + 1 < total && self.goes_on(at + 1) {
+            let filled = match out.last() {
+                Some(l) if l.row == at => l.col + l.width,
+                _ => 0,
+            };
+            let end = out.len();
+            self.letters(at + 1, out);
+            // A row that goes on is full, except for the last column if a wide character did not fit there.
+            let wide_next = end < out.len() && out[end].width == 2;
+            let full = if wide_next && filled + 1 >= self.cols {
+                self.cols - 1
+            } else {
+                self.cols
+            };
+            if filled < full {
+                let tail = out.split_off(end);
+                fill_gap(out, at, filled, full);
+                out.extend(tail);
+            }
+            at += 1;
+        }
+        at + 1
+    }
+
+    /// The last `tail_lines` lines, without empty ones at the bottom of the screen. Rows that belong together are one
+    /// line.
+    pub fn extract_text(&self, tail_lines: usize) -> String {
+        let mut end = self.total_rows();
+        while end > 0 && self.is_empty_row(end - 1) {
+            end -= 1;
+        }
+        let mut start = end;
+        let mut lines: usize = 0;
+        while start > 0 && lines < tail_lines {
+            start -= 1;
+            while start > 0 && self.goes_on(start) {
+                start -= 1;
+            }
+            lines += 1;
+        }
+        self.joined(start, 0, end, usize::MAX)
+    }
+
+    fn is_empty_row(&self, at: usize) -> bool {
+        let mut letters: Vec<Letter> = Vec::new();
+        self.letters(at, &mut letters);
+        letters.iter().all(|l| l.ch == 32)
+    }
+
+    /// Text between two places, in either order. `end_col` is the column behind the last one. Characters that are cut
+    /// in half are taken whole.
+    pub fn extract_range_text(&self, start_row: i64, start_col: usize, end_row: i64, end_col: usize) -> String {
+        let (mut first, mut last) = ((start_row, start_col), (end_row, end_col));
+        if last < first {
+            std::mem::swap(&mut first, &mut last);
+        }
+        let above = self.scrollback_len() as i64;
+        let total = self.total_rows() as i64;
+        let mut from = first.0.saturating_add(above);
+        let mut to = last.0.saturating_add(above);
+        if to < 0 || from >= total {
+            return String::new();
+        }
+        if from < 0 {
+            from = 0;
+            first.1 = 0;
+        }
+        if to >= total {
+            to = total - 1;
+            last.1 = usize::MAX;
+        }
+        self.joined(from as usize, first.1, to as usize + 1, last.1)
+    }
+
+    /// Rows `from` up to `to`, from column `first` of the first row up to column `last` of the last one.
+    fn joined(&self, from: usize, first: usize, to: usize, last: usize) -> String {
+        let mut out = String::new();
+        let mut letters: Vec<Letter> = Vec::new();
+        let mut at = from;
+        while at < to {
+            if at > from {
+                out.push('\n');
+            }
+            letters.clear();
+            let next = self.line(at, &mut letters);
+            let kept = out.len();
+            for l in &letters {
+                if (l.row == from && l.col + l.width <= first) || (l.row + 1 == to && l.col >= last) || l.row >= to {
+                    continue;
+                }
+                out.push(to_char(l.ch));
+            }
+            // Spaces that were selected on purpose would be lost too, but the screen does not tell them from empty cells.
+            while out.len() > kept && out.ends_with(" ") {
+                out.pop();
+            }
+            at = next;
+        }
+        out
+    }
+
+    /// All places where `query` stands, from the oldest row on, also across rows that belong together.
+    pub fn search(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+        let mut found: Vec<SearchMatch> = Vec::new();
+        let mut wanted: Vec<u32> = Vec::new();
+        for c in query.chars() {
+            wanted.push(folded(c as u32, case_sensitive));
+        }
+        if wanted.is_empty() {
+            return found;
+        }
+        let above = self.scrollback_len() as i64;
+        let total = self.total_rows();
+        let n = wanted.len();
+        let mut letters: Vec<Letter> = Vec::new();
+        let mut at: usize = 0;
+        while at < total {
+            letters.clear();
+            at = self.line(at, &mut letters);
+            if !case_sensitive {
+                for l in letters.iter_mut() {
+                    l.ch = folded(l.ch, false);
+                }
+            }
+            let mut i: usize = 0;
+            while i + n <= letters.len() {
+                if letters[i].ch != wanted[0] {
+                    i += 1;
+                    continue;
+                }
+                let mut k: usize = 1;
+                while k < n && letters[i + k].ch == wanted[k] {
+                    k += 1;
+                }
+                if k < n {
+                    i += 1;
+                    continue;
+                }
+                let a = &letters[i];
+                let b = &letters[i + n - 1];
+                found.push(SearchMatch {
+                    row: a.row as i64 - above,
+                    col: a.col,
+                    end_row: b.row as i64 - above,
+                    end_col: b.col + b.width,
+                });
+                i += n;
+            }
+        }
+        found
+    }
+
+    /// The address under a cell of the viewport.
+    pub fn hyperlink_at(&self, row: usize, col: usize) -> Option<String> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let mut link: u16 = 0;
+        if row >= self.offset {
+            link = self.screen[row - self.offset].cells[col].link;
+        } else {
+            let packed = self.history.row(self.history.len() - self.offset + row);
+            let mut at = PACKED_HEAD;
+            while at < packed.len() {
+                let start = get_u16(packed, at);
+                if col >= start && col < start + get_u16(packed, at + 2) {
+                    link = run_link(packed, at);
+                }
+                at = next_run(packed, at);
+            }
+        }
+        if link == 0 {
+            None
+        } else {
+            Some(self.links.url(link).to_string())
+        }
+    }
+}
+
+fn fill_gap(out: &mut Vec<Letter>, row: usize, from: usize, to: usize) {
+    for col in from..to {
+        out.push(Letter {
+            ch: 32, row: row, col: col, width: 1
+        });
+    }
+}
+
+fn folded(ch: u32, case_sensitive: bool) -> u32 {
+    if case_sensitive {
+        ch
+    } else if ch < 0x80 {
+        if ch >= 0x41 && ch <= 0x5a {
+            ch + 32
+        } else {
+            ch
+        }
+    } else {
+        match to_char(ch).to_lowercase().next() {
+            Some(c) => c as u32,
+            None => ch,
+        }
+    }
+}

@@ -1,0 +1,737 @@
+// Control characters, escape sequences and CSI sequences.
+
+use crate::cell:: {
+    palette, rgb, Attrs, Cell, ANY_UNDERLINE, BLANK
+};
+use crate::terminal:: {
+    pen_with, Charset, Cursor, Terminal
+};
+use crate::terminal:: {
+    MOUSE_ANY, MOUSE_BUTTON, MOUSE_NORMAL, MOUSE_OFF, MOUSE_X10
+};
+use crate::parser::Parser;
+
+const MAX_KEY_LEVELS: usize = 32;
+const MAX_TITLES: usize = 16;
+
+impl Terminal {
+    pub (crate) fn reply(&mut self, text: &str) {
+        self.out.extend_from_slice(text.as_bytes());
+    }
+
+    pub (crate) fn execute(&mut self, b: u8) {
+        match b {
+            0x07 => {
+                self.bell = true;
+                self.view.bell = true;
+            }
+            0x08 => {
+                self.cur.wrap_next = false;
+                self.cur.col = self.cur.col.saturating_sub(1);
+            }
+            0x09 => self.tab_forward(1),
+            0x0a..=0x0c => {
+                self.line_feed();
+                if self.modes.newline {
+                    self.cur.col = 0;
+                }
+            }
+            0x0d => {
+                self.cur.wrap_next = false;
+                self.cur.col = 0;
+            }
+            0x0e => self.cur.shifted = true,
+            0x0f => self.cur.shifted = false,
+            _ => {}
+        }
+    }
+
+    fn line_feed(&mut self) {
+        self.index();
+        self.screen[self.cur.row].wrapped = false;
+    }
+
+    fn tab_forward(&mut self, n: usize) {
+        for _ in 0..std::cmp::min(n, self.cols) {
+            let mut c = self.cur.col + 1;
+            while c < self.cols && !self.tabs[c] {
+                c += 1;
+            }
+            self.cur.col = std::cmp::min(c, self.cols - 1);
+        }
+    }
+
+    fn tab_back(&mut self, n: usize) {
+        self.cur.wrap_next = false;
+        for _ in 0..std::cmp::min(n, self.cols) {
+            let mut c = self.cur.col.saturating_sub(1);
+            while c > 0 && !self.tabs[c] {
+                c -= 1;
+            }
+            self.cur.col = c;
+        }
+    }
+
+    pub (crate) fn esc(&mut self, b: u8) {
+        let between = self.parser.intermediate;
+        if between == b'(' || between == b')' {
+            let set = match b {
+                b'0' => Charset::Graphics,
+                b'A' => Charset::British,
+                _ => Charset::Ascii,
+            };
+            if between == b'(' {
+                self.cur.g0 = set;
+            } else {
+                self.cur.g1 = set;
+            }
+            return;
+        }
+        if between == b'#' {
+            if b == b'8' {
+                self.alignment_test();
+            }
+            return;
+        }
+        if between != 0 {
+            return;
+        }
+        match b {
+            b'7' => self.save_cursor(),
+            b'8' => self.restore_cursor(),
+            b'D' => self.line_feed(),
+            b'E' => {
+                self.line_feed();
+                self.cur.col = 0;
+            }
+            b'H' => self.tabs[self.cur.col] = true,
+            b'M' => self.reverse_index(),
+            b'Z' => self.reply("\x1b[?62;22c"),
+            b'c' => self.reset(),
+            b'=' => self.modes.app_keypad = true,
+            b'>' => self.modes.app_keypad = false,
+            _ => {}
+        }
+    }
+
+    /// DECALN: the screen full of E.
+    fn alignment_test(&mut self) {
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.cur.row = 0;
+        self.cur.col = 0;
+        self.cur.wrap_next = false;
+        for r in 0..self.rows {
+            self.screen[r].clear(Cell {
+                ch: 0x45,..BLANK
+            });
+            self.mark(r);
+        }
+    }
+
+    pub (crate) fn csi(&mut self, b: u8) {
+        let prefix = self.parser.prefix;
+        let between = self.parser.intermediate;
+        if between != 0 {
+            match (between, b) {
+                (b'!', b'p') => self.soft_reset(),
+                (b' ', b'q') => self.set_cursor_style(self.parser.param(0)),
+                (b'$', b'p') => self.report_mode(prefix == b'?', self.parser.param(0)),
+                _ => {}
+            }
+            return;
+        }
+        if prefix != 0 {
+            self.private_csi(prefix, b);
+            return;
+        }
+        let n = self.parser.number(0);
+        match b {
+            b'@' => {
+                self.cur.wrap_next = false;
+                self.insert_blanks(n);
+            }
+            b'A' => self.up(n),
+            b'B' | b'e' => self.down(n),
+            b'C' | b'a' => self.to_col(self.cur.col + n),
+            b'D' => self.to_col(self.cur.col.saturating_sub(n)),
+            b'E' => {
+                self.down(n);
+                self.cur.col = 0;
+            }
+            b'F' => {
+                self.up(n);
+                self.cur.col = 0;
+            }
+            b'G' | b'`' => self.to_col(n - 1),
+            b'H' | b'f' => {
+                let col = self.parser.number(1) - 1;
+                self.to_row(n - 1);
+                self.to_col(col);
+            }
+            b'I' => self.tab_forward(n),
+            b'J' => self.erase_display(self.parser.param(0)),
+            b'K' => self.erase_line(self.parser.param(0)),
+            b'L' => self.insert_lines(n),
+            b'M' => self.delete_lines(n),
+            b'P' => {
+                self.cur.wrap_next = false;
+                self.delete_chars(n);
+            }
+            b'S' => {
+                for _ in 0..std::cmp::min(n, self.bottom - self.top + 1) {
+                    self.scroll_up(self.top, self.bottom, true);
+                }
+            }
+            b'T' => {
+                // With more parameters it is about highlighting with the mouse.
+                if self.parser.param_count() <= 1 {
+                    for _ in 0..std::cmp::min(n, self.bottom - self.top + 1) {
+                        self.scroll_down(self.top, self.bottom);
+                    }
+                }
+            }
+            b'X' => {
+                self.cur.wrap_next = false;
+                self.erase(self.cur.row, self.cur.col, std::cmp::min(self.cur.col + n, self.cols));
+            }
+            b'Z' => self.tab_back(n),
+            b'b' => {
+                if self.last_char != 0 {
+                    for _ in 0..std::cmp::min(n, self.cols * self.rows) {
+                        self.print(self.last_char);
+                    }
+                }
+            }
+            b'c' => {
+                if self.parser.param(0) == 0 {
+                    self.reply("\x1b[?62;22c");
+                }
+            }
+            b'd' => self.to_row(n - 1),
+            b'g' => match self.parser.param(0) {
+                0 => self.tabs[self.cur.col] = false,
+                3 => self.tabs.fill(false),
+                _ => {}
+            },
+            b'h' | b'l' => {
+                for i in 0..self.parser.param_count() {
+                    match self.parser.param(i) {
+                        4 => self.modes.insert = b == b'h',
+                        20 => self.modes.newline = b == b'h',
+                        _ => {}
+                    }
+                }
+            }
+            b'm' => self.cur.pen = styled(self.cur.pen, &self.parser),
+            b'n' => match self.parser.param(0) {
+                5 => self.reply("\x1b[0n"),
+                6 => self.report_cursor(""),
+                _ => {}
+            },
+            b'r' => {
+                let last = self.parser.param(1) as usize;
+                let bottom = if last == 0 || last > self.rows {
+                    self.rows
+                } else {
+                    last
+                };
+                if n < bottom {
+                    self.top = n - 1;
+                    self.bottom = bottom - 1;
+                    self.to_row(0);
+                    self.cur.col = 0;
+                }
+            }
+            b's' => self.save_cursor(),
+            b'u' => self.restore_cursor(),
+            b't' => self.window(self.parser.param(0)),
+            _ => {}
+        }
+    }
+
+    fn private_csi(&mut self, prefix: u8, b: u8) {
+        let first = self.parser.param(0);
+        match (prefix, b) {
+            (b'?', b'h') | (b'?', b'l') => {
+                for i in 0..self.parser.param_count() {
+                    self.set_mode(self.parser.param(i), b == b'h');
+                }
+            }
+            (b'?', b'J') => self.erase_display(first),
+            (b'?', b'K') => self.erase_line(first),
+            (b'?', b'n') => match first {
+                6 => self.report_cursor("?"),
+                996 => self.report_color_scheme(),
+                _ => {}
+            },
+            (b'>', b'c') => {
+                if first == 0 {
+                    self.reply("\x1b[>1;10;0c");
+                }
+            }
+            (b'>', b'q') => {
+                if first == 0 {
+                    self.reply("\x1bP>|ClackTerm(0.1.0)\x1b\\");
+                }
+            }
+            (b'>', b'm') => {
+                if first == 4 {
+                    self.modes.modify_other_keys = std::cmp::min(self.parser.param(1), 2) as u8;
+                } else if self.parser.param_count() == 0 {
+                    self.modes.modify_other_keys = 0;
+                }
+            }
+            (b'>', b'n') => {
+                if first == 4 {
+                    self.modes.modify_other_keys = 0;
+                }
+            }
+            // Kitty keyboard. Only the first flag is kept, and so reported: a frame tells the page about no other.
+            (b'?', b'u') => {
+                let text = format!("\x1b[?{}u", self.keyboard_flags());
+                self.reply(&text);
+            }
+            (b'>', b'u') => {
+                if self.keys.len() == MAX_KEY_LEVELS {
+                    self.keys.remove(0);
+                }
+                self.keys.push((first & 1) as u8);
+            }
+            (b'<', b'u') => {
+                let left = self.keys.len().saturating_sub(self.parser.number(0));
+                self.keys.truncate(left);
+            }
+            (b'=', b'u') => {
+                let flags = (first & 1) as u8;
+                let now = self.keyboard_flags();
+                let new = match self.parser.number(1) {
+                    1 => flags,
+                    2 => now | flags,
+                    3 => now & !flags,
+                    _ => now,
+                };
+                self.keys.pop();
+                self.keys.push(new);
+            }
+            _ => {}
+        }
+    }
+
+    // ---- cursor ----
+
+    fn up(&mut self, n: usize) {
+        self.cur.wrap_next = false;
+        let least = if self.cur.row >= self.top {
+            self.top
+        } else {
+            0
+        };
+        self.cur.row = std::cmp::max(self.cur.row.saturating_sub(n), least);
+    }
+
+    fn down(&mut self, n: usize) {
+        self.cur.wrap_next = false;
+        let most = if self.cur.row <= self.bottom {
+            self.bottom
+        } else {
+            self.rows - 1
+        };
+        self.cur.row = std::cmp::min(self.cur.row + n, most);
+    }
+
+    fn to_col(&mut self, col: usize) {
+        self.cur.wrap_next = false;
+        self.cur.col = std::cmp::min(col, self.cols - 1);
+    }
+
+    /// Counted from the top of the region in origin mode.
+    fn to_row(&mut self, row: usize) {
+        self.cur.wrap_next = false;
+        self.cur.row = if self.modes.origin {
+            std::cmp::min(self.top + row, self.bottom)
+        } else {
+            std::cmp::min(row, self.rows - 1)
+        };
+    }
+
+    fn report_cursor(&mut self, prefix: &str) {
+        let row = if self.modes.origin {
+            self.cur.row.saturating_sub(self.top)
+        } else {
+            self.cur.row
+        };
+        let text = format!("\x1b[{}{};{}R", prefix, row + 1, self.cur.col + 1);
+        self.reply(&text);
+    }
+
+    fn set_cursor_style(&mut self, n: u32) {
+        if n <= 6 {
+            self.modes.cursor_style = n.saturating_sub(1) as u8;
+        }
+    }
+
+    // ---- erasing and moving lines ----
+
+    fn erase_display(&mut self, what: u32) {
+        match what {
+            0 => {
+                self.erase_line(0);
+                for r in self.cur.row + 1..self.rows {
+                    self.clear_row(r);
+                }
+            }
+            1 => {
+                for r in 0..self.cur.row {
+                    self.clear_row(r);
+                }
+                self.erase_line(1);
+            }
+            2 => {
+                self.cur.wrap_next = false;
+                self.clear_screen();
+            }
+            3 => {
+                if !self.alt {
+                    self.clear_history();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn erase_line(&mut self, what: u32) {
+        self.cur.wrap_next = false;
+        let r = self.cur.row;
+        let c = self.cur.col;
+        match what {
+            0 => {
+                if c == 0 {
+                    self.clear_row(r);
+                } else {
+                    self.erase(r, c, self.cols);
+                }
+            }
+            1 => self.erase(r, 0, c + 1),
+            2 => self.clear_row(r),
+            _ => {}
+        }
+    }
+
+    fn insert_lines(&mut self, n: usize) {
+        let r = self.cur.row;
+        if r >= self.top && r <= self.bottom {
+            for _ in 0..std::cmp::min(n, self.bottom - r + 1) {
+                self.scroll_down(r, self.bottom);
+            }
+            self.to_col(0);
+        }
+    }
+
+    fn delete_lines(&mut self, n: usize) {
+        let r = self.cur.row;
+        if r >= self.top && r <= self.bottom {
+            for _ in 0..std::cmp::min(n, self.bottom - r + 1) {
+                self.scroll_up(r, self.bottom, false);
+            }
+            self.to_col(0);
+        }
+    }
+
+    // ---- modes ----
+
+    fn set_mouse(&mut self, mode: u8, on: bool) {
+        if on {
+            self.modes.mouse_mode = mode;
+        } else {
+            self.modes.mouse_mode = MOUSE_OFF;
+        }
+    }
+
+    fn set_mode(&mut self, mode: u32, on: bool) {
+        match mode {
+            1 => self.modes.app_cursor = on,
+            5 => self.modes.reverse_video = on,
+            6 => {
+                self.modes.origin = on;
+                self.to_row(0);
+                self.cur.col = 0;
+            }
+            7 => {
+                self.modes.autowrap = on;
+                if !on {
+                    self.cur.wrap_next = false;
+                }
+            }
+            9 => self.set_mouse(MOUSE_X10, on),
+            12 => {
+                let kind = self.modes.cursor_style & !1;
+                self.modes.cursor_style = if on {
+                    kind
+                } else {
+                    kind | 1
+                };
+            }
+            25 => self.modes.cursor_visible = on,
+            47 => self.use_alt(on),
+            66 => self.modes.app_keypad = on,
+            1000 => self.set_mouse(MOUSE_NORMAL, on),
+            1002 => self.set_mouse(MOUSE_BUTTON, on),
+            1003 => self.set_mouse(MOUSE_ANY, on),
+            1004 => self.modes.focus_events = on,
+            1005 => self.modes.mouse_utf8 = on,
+            1006 => self.modes.mouse_sgr = on,
+            1007 => self.modes.alt_scroll = on,
+            1047 => {
+                if !on && self.alt {
+                    self.clear_screen();
+                }
+                self.use_alt(on);
+            }
+            1048 => {
+                if on {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            1049 => {
+                if on && !self.alt {
+                    self.save_cursor();
+                    self.use_alt(true);
+                    self.clear_screen();
+                } else if !on && self.alt {
+                    self.use_alt(false);
+                    self.restore_cursor();
+                }
+            }
+            2004 => self.modes.bracketed_paste = on,
+            2026 => {
+                if on {
+                    self.begin_sync();
+                } else {
+                    self.end_sync();
+                }
+            }
+            2031 => self.modes.color_scheme_updates = on,
+            _ => {}
+        }
+    }
+
+    /// DECRQM. Programs ask for 2026 this way before they use it.
+    fn report_mode(&mut self, private: bool, mode: u32) {
+        let m = self.modes;
+        let state: Option<bool> = if private {
+            match mode {
+                1 => Some(m.app_cursor),
+                5 => Some(m.reverse_video),
+                6 => Some(m.origin),
+                7 => Some(m.autowrap),
+                9 => Some(m.mouse_mode == MOUSE_X10),
+                12 => Some(m.cursor_style & 1 == 0),
+                25 => Some(m.cursor_visible),
+                47 | 1047 | 1049 => Some(self.alt),
+                66 => Some(m.app_keypad),
+                1000 => Some(m.mouse_mode == MOUSE_NORMAL),
+                1002 => Some(m.mouse_mode == MOUSE_BUTTON),
+                1003 => Some(m.mouse_mode == MOUSE_ANY),
+                1004 => Some(m.focus_events),
+                1005 => Some(m.mouse_utf8),
+                1006 => Some(m.mouse_sgr),
+                1007 => Some(m.alt_scroll),
+                2004 => Some(m.bracketed_paste),
+                2026 => Some(m.sync_output),
+                2031 => Some(m.color_scheme_updates),
+                _ => None,
+            }
+        } else {
+            match mode {
+                4 => Some(m.insert),
+                20 => Some(m.newline),
+                _ => None,
+            }
+        };
+        let value = match state {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        };
+        let text = format!("\x1b[{}{};{}$y", if private {
+            "?"
+        } else {
+            ""
+        }, mode, value);
+        self.reply(&text);
+    }
+
+    pub (crate) fn report_color_scheme(&mut self) {
+        let text = if self.theme_dark {
+            "\x1b[?997;1n"
+        } else {
+            "\x1b[?997;2n"
+        };
+        self.reply(text);
+    }
+
+    /// DECSTR.
+    fn soft_reset(&mut self) {
+        self.modes.app_cursor = false;
+        self.modes.app_keypad = false;
+        self.modes.origin = false;
+        self.modes.autowrap = true;
+        self.modes.insert = false;
+        self.modes.cursor_visible = true;
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.cur = Cursor {
+            row: self.cur.row, col: self.cur.col,..Cursor::new()
+        };
+        self.saved = Cursor::new();
+    }
+
+    fn window(&mut self, what: u32) {
+        match what {
+            18 => {
+                let text = format!("\x1b[8;{};{}t", self.rows, self.cols);
+                self.reply(&text);
+            }
+            22 => {
+                if self.parser.param(1) != 1 && self.titles.len() < MAX_TITLES {
+                    self.titles.push(self.title.clone());
+                }
+            }
+            23 => {
+                if self.parser.param(1) != 1 {
+                    if let Some(title) = self.titles.pop() {
+                        self.set_title(&title);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A color after 38, 48 or 58, and the index of the last parameter that belongs to it.
+fn extended_color(p: &Parser, at: usize) -> (Option<u32>, usize) {
+    let mut end = at;
+    while p.is_sub(end + 1) {
+        end += 1;
+    }
+    if end > at {
+        // 38:5:n, 38:2:r:g:b, or 38:2:space:r:g:b
+        let color = match p.param(at + 1) {
+            5 => indexed(p.param(at + 2)),
+            2 => {
+                if end >= at + 4 {
+                    let from = if end >= at + 5 {
+                        at + 3
+                    } else {
+                        at + 2
+                    };
+                    direct(p.param(from), p.param(from + 1), p.param(from + 2))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        return (color, end);
+    }
+    match p.param(at + 1) {
+        5 => (indexed(p.param(at + 2)), at + 2),
+        2 => (direct(p.param(at + 2), p.param(at + 3), p.param(at + 4)), at + 4),
+        _ => (None, at + 1),
+    }
+}
+
+fn indexed(n: u32) -> Option<u32> {
+    if n < 256 {
+        Some(palette(n))
+    } else {
+        None
+    }
+}
+
+fn direct(r: u32, g: u32, b: u32) -> Option<u32> {
+    if r < 256 && g < 256 && b < 256 {
+        Some(rgb(r, g, b))
+    } else {
+        None
+    }
+}
+
+/// SGR: the pen after the parameters in `p`.
+fn styled(pen: Cell, p: &Parser) -> Cell {
+    let mut pen = pen;
+    if p.param_count() == 0 {
+        return plain(pen);
+    }
+    let mut i: usize = 0;
+    while i < p.param_count() {
+        let n = p.param(i);
+        match n {
+            0 => pen = plain(pen),
+            1 => pen.attrs |= Attrs::BOLD,
+            2 => pen.attrs |= Attrs::DIM,
+            3 => pen.attrs |= Attrs::ITALIC,
+            4 => {
+                let kind = if p.is_sub(i + 1) {
+                    p.param(i + 1)
+                } else {
+                    1
+                };
+                let on = match kind {
+                    0 => 0,
+                    2 => Attrs::DOUBLE_UNDERLINE,
+                    3 => Attrs::CURLY_UNDERLINE,
+                    _ => Attrs::UNDERLINE,
+                };
+                pen = pen_with(pen, on, ANY_UNDERLINE);
+            }
+            5 | 6 => pen.attrs |= Attrs::BLINK,
+            7 => pen.attrs |= Attrs::INVERSE,
+            8 => pen.attrs |= Attrs::HIDDEN,
+            9 => pen.attrs |= Attrs::STRIKETHROUGH,
+            21 => pen = pen_with(pen, Attrs::DOUBLE_UNDERLINE, ANY_UNDERLINE),
+            22 => pen = pen_with(pen, 0, Attrs::BOLD | Attrs::DIM),
+            23 => pen = pen_with(pen, 0, Attrs::ITALIC),
+            24 => pen = pen_with(pen, 0, ANY_UNDERLINE),
+            25 => pen = pen_with(pen, 0, Attrs::BLINK),
+            27 => pen = pen_with(pen, 0, Attrs::INVERSE),
+            28 => pen = pen_with(pen, 0, Attrs::HIDDEN),
+            29 => pen = pen_with(pen, 0, Attrs::STRIKETHROUGH),
+            30..=37 => pen.fg = palette(n - 30),
+            39 => pen.fg = 0,
+            40..=47 => pen.bg = palette(n - 40),
+            49 => pen.bg = 0,
+            90..=97 => pen.fg = palette(n - 90 + 8),
+            100..=107 => pen.bg = palette(n - 100 + 8),
+            38 | 48 | 58 => {
+                let (color, end) = extended_color(p, i);
+                if let Some(v) = color {
+                    // 58 colors the underline, which a frame has no place for.
+                    if n == 38 {
+                        pen.fg = v;
+                    } else if n == 48 {
+                        pen.bg = v;
+                    }
+                }
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+        while p.is_sub(i) {
+            i += 1;
+        }
+    }
+    pen
+}
+
+/// No style. A link is not one.
+fn plain(pen: Cell) -> Cell {
+    Cell {
+        ch: 32, fg: 0, bg: 0, attrs: pen.attrs & Attrs::HAS_HYPERLINK, link: pen.link
+    }
+}

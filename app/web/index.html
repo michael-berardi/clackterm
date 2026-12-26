@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClackTerm</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="bar" data-bezel-drag-region>
+  <div id="tabs" role="tablist" aria-label="Tabs"></div>
+  <button id="add" class="icon" type="button" aria-label="New tab" title="New tab (⌘T)">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+  </button>
+  <div id="spring" data-bezel-drag-region></div>
+  <button id="look" class="icon" type="button" aria-label="Appearance" title="Appearance" aria-haspopup="true" aria-expanded="false">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" class="solid"/></svg>
+  </button>
+</header>
+<main id="stage"></main>
+<div id="looks" role="group" aria-label="Appearance" hidden></div>
+<form id="find" role="search" hidden>
+  <input id="query" type="text" aria-label="Find in terminal" placeholder="Find" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+  <output id="count" for="query"></output>
+  <button id="case" class="icon" type="button" aria-label="Match case" title="Match case" aria-pressed="false">Aa</button>
+  <button id="older" class="icon" type="button" aria-label="Previous match" title="Previous match (↩)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 10l4-4 4 4"/></svg></button>
+  <button id="newer" class="icon" type="button" aria-label="Next match" title="Next match (⇧↩)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+  <button id="done" class="icon" type="button" aria-label="Close find" title="Close (esc)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+</form>
+<div id="toast" role="status" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

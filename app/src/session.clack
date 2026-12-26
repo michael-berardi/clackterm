@@ -1,0 +1,225 @@
+// One shell: its terminal, its engine and the two threads that move bytes between them.
+
+use std::sync::atomic:: {
+    AtomicBool, AtomicI64, Ordering
+};
+use std::sync:: {
+    mpsc, Arc, Mutex
+};
+use crate::hub::Hub;
+use clackterm::Terminal;
+
+extern "C" {
+    #[axiom]
+    fn clackterm_process_cwd(pid: i64) -> String;
+    #[axiom]
+    fn clackterm_process_name(pid: i64) -> String;
+}
+
+const READ_SIZE: i64 = 65536;
+const SIGHUP: i64 = 1;
+const SIGCONT: i64 = 19;
+
+pub struct Session {
+    pub id: String,
+    pub pid: i64,
+    pub fd: i64,
+    /// Held for signals, sizes and reaping, so that no signal goes to a number that belongs to another program by then.
+    pub pty: Mutex<pty::Pty>,
+    pub term: Mutex<Terminal>,
+    input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    /// There may be something to paint.
+    pub pending: AtomicBool,
+    /// The next frame has every row.
+    pub full: AtomicBool,
+    pub visible: AtomicBool,
+    /// Nobody looks at it any more: no events.
+    pub closing: AtomicBool,
+    /// Reaped, and its last output is in the engine.
+    pub ended: AtomicBool,
+    pub painted_ns: AtomicI64,
+    pub started_ns: i64,
+    pub exit_code: AtomicI64,
+}
+
+pub struct Start {
+    pub id: String,
+    pub shell: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub cols: usize,
+    pub rows: usize,
+    pub scrollback: usize,
+}
+
+fn is_utf8(locale: &str) -> bool {
+    let l = locale.to_lowercase();
+    l.ends_with("utf-8") || l.ends_with("utf8")
+}
+
+fn command(start: &Start) -> pty::Command {
+    let mut c = pty::command(&start.shell);
+    for a in &start.args {
+        pty::arg(&mut c, a);
+    }
+    pty::env(&mut c, "TERM", "xterm-256color");
+    pty::env(&mut c, "COLORTERM", "truecolor");
+    pty::env(&mut c, "TERM_PROGRAM", "ClackTerm");
+    pty::env(&mut c, "TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    if !is_utf8(&std::env::var("LANG").unwrap_or_default()) {
+        pty::env(&mut c, "LANG", "en_US.UTF-8");
+    }
+    // They describe the terminal that this app was started from.
+    for name in ["TERM_SESSION_ID", "TMUX", "TMUX_PANE", "STY", "WINDOWID", "COLUMNS", "LINES", "TERMCAP", "NO_COLOR"] {
+        pty::env_remove(&mut c, name);
+    }
+    c.cwd = start.cwd.clone();
+    c
+}
+
+impl Session {
+    pub fn start(hub: &Arc<Hub>, start: &Start) -> Result<Arc<Session>, String> {
+        let mut term = Terminal::new(start.cols, start.rows, start.scrollback);
+        hub.theme().apply(&mut term);
+        let p = pty::spawn(&command(start), term.rows() as i64, term.cols() as i64)?;
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let session = Arc::new(Session {
+            id: start.id.clone(),
+            pid: p.pid,
+            fd: p.fd,
+            pty: Mutex::new(p),
+            term: Mutex::new(term),
+            input: Mutex::new(Some(tx)),
+            pending: AtomicBool::new(true),
+            full: AtomicBool::new(true),
+            visible: AtomicBool::new(true),
+            closing: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            painted_ns: AtomicI64::new(0),
+            started_ns: std::time::monotonic_ns(),
+            exit_code: AtomicI64::new(-1),
+        });
+        let writing = session.clone();
+        let writer = std::thread::spawn(move || writing.write_all(rx));
+        let reading = session.clone();
+        let hub = hub.clone();
+        std::thread::spawn(move || {
+            reading.read_all(&hub);
+            reading.reap();
+            // Without a sender the writer ends, and only then may the descriptor be closed.
+            *reading.input.lock().unwrap() = None;
+            let _ = writer.join();
+            pty::close(&mut *reading.pty.lock().unwrap());
+            reading.ended.store(true, Ordering::SeqCst);
+            hub.wants_paint(&reading);
+            hub.wake();
+        });
+        Ok(session)
+    }
+
+    // Blocks in the kernel until there is output: a quiet terminal costs no processor time.
+    fn read_all(&self, hub: &Hub) {
+        let mut buffer: Vec<u8> = Vec::new();
+        loop {
+            buffer.clear();
+            let n = pty::read_raw(self.fd, READ_SIZE, -1, &mut buffer);
+            if n <= 0 {
+                return;
+            }
+            if self.closing.load(Ordering::Relaxed) {
+                continue;
+            }
+            let result = self.term.lock().unwrap().feed(&buffer);
+            if !result.responses.is_empty() {
+                self.send(result.responses);
+            }
+            if let Some(text) = result.clipboard_set {
+                hub.clipboard(&self.id, &text);
+            }
+            if result.dirty {
+                hub.wants_paint(self);
+            }
+        }
+    }
+
+    fn write_all(&self, rx: mpsc::Receiver<Vec<u8>>) {
+        while let Ok(data) = rx.recv() {
+            let mut rest = data;
+            while !rest.is_empty() && !self.closing.load(Ordering::Relaxed) {
+                // In slices of time, so that a program that never reads cannot keep the session from closing.
+                let n = pty::write_raw(self.fd, &rest, 100);
+                if n < 0 {
+                    return;
+                }
+                rest = rest[n as usize..].to_vec();
+            }
+        }
+    }
+
+    // The terminal is closed, so the shell has ended or is about to.
+    fn reap(&self) {
+        for _ in 0..100 {
+            if let Ok(Some(exit)) = pty::try_wait(&mut *self.pty.lock().unwrap()) {
+                self.exit_code.store(exit.code, Ordering::SeqCst);
+                return;
+            }
+            std::time::sleep_ms(5);
+        }
+        if let Ok(exit) = pty::terminate(&mut *self.pty.lock().unwrap(), 200) {
+            self.exit_code.store(exit.code, Ordering::SeqCst);
+        }
+    }
+
+    /// Bytes for the program, in order. Never waits.
+    pub fn send(&self, data: Vec<u8>) {
+        if let Some(tx) = self.input.lock().unwrap().as_ref() {
+            let _ = tx.send(data);
+        }
+    }
+
+    pub fn resize(&self, cols: usize, rows: usize) {
+        let (cols, rows) = {
+            let mut term = self.term.lock().unwrap();
+            term.resize(cols, rows);
+            (term.cols(), term.rows())
+        };
+        pty::resize(&*self.pty.lock().unwrap(), rows as i64, cols as i64);
+        self.full.store(true, Ordering::SeqCst);
+    }
+
+    pub fn hang_up(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        let p = self.pty.lock().unwrap();
+        pty::signal(&*p, SIGHUP);
+        pty::signal(&*p, SIGCONT);
+    }
+
+    pub fn kill(&self) {
+        pty::kill(&*self.pty.lock().unwrap());
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    pub fn cwd(&self) -> String {
+        unsafe {
+            clackterm_process_cwd(self.pid)
+        }
+    }
+
+    /// The program in front, such as `vim`; the shell itself when it waits for a command.
+    pub fn process(&self) -> String {
+        let front = pty::foreground(&*self.pty.lock().unwrap());
+        let name = unsafe {
+            clackterm_process_name(front)
+        };
+        if name.is_empty() {
+            unsafe {
+                clackterm_process_name(self.pid)
+            }
+        } else {
+            name
+        }
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "clackterm_app"
+version = "0.1.0"
+description = "The native half of the ClackTerm app: shells on pseudo-terminals, one engine each, and the frames they draw."
+license = "Apache-2.0"
+entry = "src/lib.clack"
+
+[build]
+c_sources = ["c/process.c"]
+
+[dependencies]
+clackterm = { path = "../engine" }
+pty = "1.0.0"

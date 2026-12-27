@@ -1,6 +1,6 @@
 # Benchmarks
 
-ClackTerm 0.2.0, measured on December 26, 2026 on an Apple M5 Max with macOS 27.0.1, Clack 0.10.0, Bezel 0.7.2, and Node 22.23.5. MB and KB are decimal unless noted as MiB/KiB.
+ClackTerm 0.2.0, measured on December 26, 2026 on an Apple M5 Max with macOS 27.0.1, Clack 0.10.0, Bezel 0.7.2, and Node 22.23.5. MB and KB are decimal unless noted as MiB/KiB. <!-- audit: older clack -->
 
 ## Engine throughput
 

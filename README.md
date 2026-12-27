@@ -42,9 +42,9 @@ Engine throughput against stock `@xterm/headless` 6.0.0 on the same 32 MiB input
 
 Requires macOS 14 or later on Apple silicon.
 
-Download the signed and notarized **`ClackTerm-0.2.0-macos-arm64.dmg`** (or `.zip`) from the [latest release](https://github.com/michael-berardi/clackterm/releases/latest) and drag **ClackTerm.app** to **Applications**.
+Download the signed and notarized **`ClackTerm-<version>-macos-arm64.dmg`** (or `.zip`) from the [latest release](https://github.com/michael-berardi/clackterm/releases/latest) and drag **ClackTerm.app** to **Applications**.
 
-To build and install from source (needs Apple Command Line Tools, [Clack](https://github.com/michael-berardi/clack) 0.10+, [Bezel](https://github.com/michael-berardi/bezel) 0.7.1+, and Node 22.18+):
+To build and install from source (needs Apple Command Line Tools, [Clack](https://github.com/michael-berardi/clack) 0.10.2+, [Bezel](https://github.com/michael-berardi/bezel) 0.7.3+, and Node 22.18+):
 
 ```sh
 git clone https://github.com/michael-berardi/clackterm.git

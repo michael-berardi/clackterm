@@ -21,14 +21,14 @@ change of the format lands in both, with a test on each side.
 ## Build
 
 You need macOS 14 or later with Apple's command line tools,
-[Clack](https://github.com/michael-berardi/clack) 0.10 or later,
-[Bezel](https://github.com/michael-berardi/bezel) 0.7.1 or later, and Node 22.18
+[Clack](https://github.com/michael-berardi/clack) 0.10.2 or later,
+[Bezel](https://github.com/michael-berardi/bezel) 0.7.3 or later, and Node 22.18
 or later with npm. Node is used for the page's bundler and tests only.
 
 ```sh
 make build     # the program: app/build/clackterm
 make bundle    # the app: app/build/ClackTerm.app
-make install   # the app in ~/Applications, and the command in ~/.local/bin
+make install   # the app in /Applications, and the command in ~/.local/bin
 make clean
 ```
 

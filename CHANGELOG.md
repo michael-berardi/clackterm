@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- Updated the build toolchain to Clack 0.10.2 and Bezel 0.7.3.
+
 ## 0.2.1
 
 ### Bug fixes

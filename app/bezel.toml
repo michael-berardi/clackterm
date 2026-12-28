@@ -1,6 +1,6 @@
 [app]
 name = "ClackTerm"
-version = "0.2.3"
+version = "0.2.4"
 web = "web/dist"
 
 [window]
@@ -11,6 +11,7 @@ min_width = 420
 min_height = 240
 title_bar = "overlay"
 traffic_light_position = [16, 30]
+traffic_lights_dimmed = true
 vibrancy = "hudWindow"
 vibrancy_state = "active"
 file_drops = true

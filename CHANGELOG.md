@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4
+
+- Keep the macOS traffic light buttons at Apple's default spacing by rebuilding with Bezel 0.7.7 (fixes spacing drift when AppKit lays out window buttons one at a time).
+- Dim the macOS traffic light buttons to uniform Apple-matched gray until hovered (`traffic_lights_dimmed = true`), keeping native hover colors, glyphs, clicks, accessibility, and the green-button window menu.
+- Handle `--version` / `-V` directly without launching the GUI window (via Bezel 0.7.7).
+
 ## 0.2.3
 
 - Updated the build toolchain to Clack 0.10.7 and Bezel 0.7.4.

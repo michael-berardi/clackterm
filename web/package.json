@@ -1,6 +1,6 @@
 {
   "name": "clackterm-web",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Zero-dependency Canvas2D terminal surface for CTRM v1 binary frames.",
   "private": true,
   "type": "module",

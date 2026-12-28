@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.5
+
+- Updated the build toolchain to Clack 0.10.11 and Bezel 0.7.9.
+
 ## 0.2.4
 
 - Keep the macOS traffic light buttons at Apple's default spacing by rebuilding with Bezel 0.7.7 (fixes spacing drift when AppKit lays out window buttons one at a time).

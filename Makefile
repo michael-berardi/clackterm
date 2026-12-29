@@ -1,5 +1,5 @@
 # ClackTerm: `make bundle` builds ClackTerm.app, `make build` only the program.
-# Needs macOS with Apple's command line tools, Clack 0.10.11+, Bezel 0.7.9+ and Node 22.18+ (for the page's bundler only).
+# Needs macOS with Apple's command line tools, Clack 0.10.11+, Bezel 0.7.12+ and Node 22.18+ (for the page's bundler only).
 
 PREFIX ?= $(HOME)/.local
 APPDIR ?= /Applications

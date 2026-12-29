@@ -22,7 +22,7 @@ change of the format lands in both, with a test on each side.
 
 You need macOS 14 or later with Apple's command line tools,
 [Clack](https://github.com/michael-berardi/clack) 0.10.11 or later,
-[Bezel](https://github.com/michael-berardi/bezel) 0.7.9 or later, and Node 22.18
+[Bezel](https://github.com/michael-berardi/bezel) 0.7.12 or later, and Node 22.18
 or later with npm. Node is used for the page's bundler and tests only.
 
 ```sh

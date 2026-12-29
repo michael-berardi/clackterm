@@ -1,6 +1,6 @@
 [package]
 name = "clackterm_app"
-version = "0.2.6"
+version = "0.2.7"
 description = "The native half of the ClackTerm app: shells on pseudo-terminals, one engine each, and the frames they draw."
 license = "Apache-2.0"
 entry = "src/lib.clack"

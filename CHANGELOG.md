@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.7
+
+- Updated the build toolchain to Clack 0.10.12 and Bezel 0.7.12.
+- Hardened the engine `throughput` test against transient CPU contention in debug `clack test` runs.
+
 ## 0.2.6
 
 - Updated the build toolchain to Clack 0.10.11 and Bezel 0.7.12.

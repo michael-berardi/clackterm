@@ -44,7 +44,7 @@ Requires macOS 14 or later on Apple silicon.
 
 Download the signed and notarized **`ClackTerm-<version>-macos-arm64.dmg`** (or `.zip`) from the [latest release](https://github.com/michael-berardi/clackterm/releases/latest) and drag **ClackTerm.app** to **Applications**.
 
-To build and install from source (needs Apple Command Line Tools, [Clack](https://github.com/michael-berardi/clack) 0.10.12+, [Bezel](https://github.com/michael-berardi/bezel) 0.7.13+, and Node 22.18+):
+To build and install from source (needs Apple Command Line Tools, [Clack](https://github.com/michael-berardi/clack) 0.11.0+, [Bezel](https://github.com/michael-berardi/bezel) 0.7.13+, and Node 22.18+):
 
 ```sh
 git clone https://github.com/michael-berardi/clackterm.git
